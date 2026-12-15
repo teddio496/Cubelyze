@@ -7,6 +7,18 @@ Includes a click-and-drag review timeline, frame stepping, playback speeds,
 elapsed/total time in milliseconds, and timestamped annotations.
 Requires macOS 14 or later. Built with Swift and SwiftUI; no third-party dependencies.
 
+[![Reviewing a solve: phases, events and a tagged OLL case](docs/media/review.png)](docs/media/demo.mp4)
+
+[▶ 30-second demo](docs/media/demo.mp4): mark phases while a solve plays, log a pause, rotation and regrip, tag cases.
+
+<table><tr>
+<td><a href="docs/media/library.png"><img src="docs/media/library.png" alt="Solve library"></a></td>
+<td><a href="docs/media/cases.png"><img src="docs/media/cases.png" alt="Case statistics"></a></td>
+<td><a href="docs/media/split.png"><img src="docs/media/split.png" alt="Splitting a practice recording"></a></td>
+</tr></table>
+
+The footage is rendered, not filmed: [docs/media](docs/media/README.md) explains how to regenerate it.
+
 ## Requirements
 
 - macOS 14 or later
