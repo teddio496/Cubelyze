@@ -36,6 +36,11 @@ final class PlaybackModel: ObservableObject {
         UserDefaults.standard.object(forKey: "ShowsAnalysisOverlay") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showsAnalysisOverlay, forKey: "ShowsAnalysisOverlay") }
     }
+    /// Split mode: the selected solve range of the open recording.
+    @Published var selectedExtractionID: UUID?
+    @Published var extractionMessage: String?
+    private var previewEnd: Double?
+    private var videoLoadTask: Task<Void, Never>?
     private var restorePosition: Double?
     private var timelineUndoRecorded = false
     private var seekTarget: CMTime?
@@ -50,10 +55,21 @@ final class PlaybackModel: ObservableObject {
     private var videoURL: URL?
     private var scopedVideoURL: URL?
     private var lastTimelineEditSeek: TimeInterval = 0
-    private let analysisStore = AnalysisStore()
+    private let analysisStore: AnalysisStore
     private let trimStore = VideoTrimStore()
 
     func videoExists(for solve: Solve) -> Bool { analysisStore.videoExists(for: solve) }
+    /// Solves for the library and statistics; recordings are only sources.
+    var librarySolves: [Solve] { solves.filter { $0.isRecording != true } }
+    var recordings: [Solve] { solves.filter { $0.isRecording == true } }
+    var isExtracting: Bool { selectedSolve?.isRecording == true }
+    func extractedSolves(of recordingID: UUID?) -> [Solve] {
+        solves.filter { $0.sourceRecordingID == recordingID && $0.sourceRange != nil }
+            .sorted { $0.sourceRange!.start < $1.sourceRange!.start }
+    }
+    var extractedSolves: [Solve] { extractedSolves(of: selectedSolveID) }
+    var selectedExtraction: Solve? { extractedSolves.first { $0.id == selectedExtractionID } }
+    var pendingExtractionStart: Double? { selectedSolve?.pendingExtractionStart }
     var selectedSolve: Solve? { solves.first { $0.id == selectedSolveID } }
     var phaseTemplate: SolveMethodTemplate { selectedSolve?.phaseTemplate ?? .standard }
     /// Cheap enough for every render; the original's presence is checked when an action runs.
@@ -66,7 +82,7 @@ final class PlaybackModel: ObservableObject {
     }
     var trimRange: (start: Double, end: Double)? {
         guard !isTrimming, isReady, duration > 0, let solve = selectedSolve,
-              solve.trimmedAt == nil, pendingSegment == nil,
+              solve.trimmedAt == nil, solve.sourceRange == nil, solve.isRecording != true, pendingSegment == nil,
               phaseTemplate.isComplete(segments),
               let first = segments.first, let last = segments.last,
               first.start >= 0, last.end <= duration + 0.05,
@@ -82,7 +98,7 @@ final class PlaybackModel: ObservableObject {
         return (first.start, min(last.end, duration))
     }
 
-    var completedSolveDurations: [Double] { solves.compactMap(\.completedDuration) }
+    var completedSolveDurations: [Double] { librarySolves.compactMap(\.completedDuration) }
 
     func updateMethodTemplate(_ template: SolveMethodTemplate) {
         guard !isTrimming, template != phaseTemplate, !template.phases.isEmpty,
@@ -108,9 +124,10 @@ final class PlaybackModel: ObservableObject {
     var sequenceComplete: Bool { pendingSegment == nil && phaseTemplate.isComplete(segments) }
 
     func adjacentSolve(_ offset: Int) -> Solve? {
-        guard let index = solves.firstIndex(where: { $0.id == selectedSolveID }),
-              solves.indices.contains(index + offset) else { return nil }
-        return solves[index + offset]
+        let library = librarySolves
+        guard let index = library.firstIndex(where: { $0.id == selectedSolveID }),
+              library.indices.contains(index + offset) else { return nil }
+        return library[index + offset]
     }
     func openAdjacentSolve(_ offset: Int) {
         if let solve = adjacentSolve(offset) { openSolve(solve) }
@@ -133,7 +150,7 @@ final class PlaybackModel: ObservableObject {
         registerUndo(editSnapshot, name: name)
     }
     private func registerUndo(_ snapshot: EditSnapshot, name: String) {
-        let manager = NSApp.keyWindow?.undoManager
+        let manager = NSApp?.keyWindow?.undoManager
         manager?.registerUndo(withTarget: self) { model in
             MainActor.assumeIsolated {
                 guard model.selectedSolveID == snapshot.solveID else { return }
@@ -155,7 +172,9 @@ final class PlaybackModel: ObservableObject {
         scheduleSave()
     }
 
-    init() {
+    /// `maintenance: false` skips app-level cleanup, for tests with a temporary store.
+    init(analysisStore: AnalysisStore = AnalysisStore(), maintenance: Bool = true) {
+        self.analysisStore = analysisStore
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
         ) { [weak self] notification in
@@ -175,13 +194,14 @@ final class PlaybackModel: ObservableObject {
         }
         do { solves = try analysisStore.allSolves() }
         catch { errorMessage = "Could not load solve library: \(error.localizedDescription)" }
-        trimStore.removeLegacyDeletionQueue()
+        if maintenance { trimStore.removeLegacyDeletionQueue() }
     }
 
     deinit {
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
         saveTask?.cancel()
+        videoLoadTask?.cancel()
         scopedVideoURL?.stopAccessingSecurityScopedResource()
     }
 
@@ -205,7 +225,7 @@ final class PlaybackModel: ObservableObject {
         for url in urls where url.isFileURL {
             let file = url.standardizedFileURL
             if let match = solves.first(where: {
-                analysisStore.resolveVideoURL(for: $0).standardizedFileURL == file
+                $0.sourceRange == nil && analysisStore.resolveVideoURL(for: $0).standardizedFileURL == file
             }) {
                 existing += 1
                 if urls.count == 1 { first = match }
@@ -230,7 +250,7 @@ final class PlaybackModel: ObservableObject {
         importMessage = "Imported \(added) video(s). \(existing) already in library. \(failed) failed."
     }
 
-    private static func recordingDate(for url: URL) async -> Date {
+    static func recordingDate(for url: URL) async -> Date {
         let asset = AVURLAsset(url: url)
         if let item = try? await asset.load(.creationDate),
            let date = try? await item.load(.dateValue) { return date }
@@ -264,25 +284,37 @@ final class PlaybackModel: ObservableObject {
         let file = url.standardizedFileURL
         let accessed = file.startAccessingSecurityScopedResource()
         defer { if accessed { file.stopAccessingSecurityScopedResource() } }
-        var updated = solves[index]
-        updated.videoPath = file.path
-        updated.videoBookmark = analysisStore.bookmark(for: file)
+        let bookmark = analysisStore.bookmark(for: file)
+        // A recording and the solves split from it share one file: relink them together.
+        let sourceID = solves[index].sourceRecordingID ?? (solves[index].isRecording == true ? solves[index].id : nil)
+        let related = solves.indices.filter {
+            $0 == index || (sourceID != nil && (solves[$0].id == sourceID || solves[$0].sourceRecordingID == sourceID))
+        }
         do {
-            try analysisStore.save(updated)
-            solves[index] = updated
-            if selectedSolveID == id { openSolve(updated) }
-            importMessage = "Video relinked."
+            for member in related {
+                var value = solves[member]
+                value.videoPath = file.path
+                value.videoBookmark = bookmark
+                try analysisStore.save(value)
+                solves[member] = value
+            }
+            if let selected = selectedSolve, related.contains(where: { solves[$0].id == selected.id }) { openSolve(selected) }
+            importMessage = related.count > 1 ? "Video relinked for \(related.count) entries." : "Video relinked."
         } catch { saveMessage = "Could not relink video: \(error.localizedDescription)" }
     }
 
     func openSolve(_ solve: Solve) {
         guard !isTrimming else { return }
         let url = analysisStore.resolveVideoURL(for: solve)
+        videoLoadTask?.cancel()
+        previewEnd = nil
+        selectedExtractionID = nil
+        extractionMessage = nil
         saveTask?.cancel()
         saveNow()
         player.pause()
         scopedVideoURL?.stopAccessingSecurityScopedResource()
-        NSApp.keyWindow?.undoManager?.removeAllActions(withTarget: self)
+        NSApp?.keyWindow?.undoManager?.removeAllActions(withTarget: self)
         timelineUndoRecorded = false
         restorePosition = solve.lastPosition
         selectedSolveID = solve.id
@@ -311,7 +343,22 @@ final class PlaybackModel: ObservableObject {
         playAfterSeek = false
         scrubPosition = nil
         reachedEnd = false
-        player.replaceCurrentItem(with: videoURL.map(AVPlayerItem.init(url:)))
+        player.replaceCurrentItem(with: nil)
+        if let videoURL, let range = solve.sourceRange {
+            // A split solve plays its range as a standalone, zero-based video; nothing is copied.
+            videoLoadTask = Task { [weak self] in
+                do {
+                    let clip = try await Self.clipAsset(source: videoURL, range: range)
+                    guard !Task.isCancelled, let self, self.selectedSolveID == solve.id else { return }
+                    self.player.replaceCurrentItem(with: AVPlayerItem(asset: clip))
+                } catch {
+                    guard !Task.isCancelled, let self, self.selectedSolveID == solve.id else { return }
+                    self.errorMessage = "Could not open this solve: \(error.localizedDescription)"
+                }
+            }
+        } else if let videoURL {
+            player.replaceCurrentItem(with: AVPlayerItem(url: videoURL))
+        }
         // Review opens paused; restore the saved playhead when the asset is ready.
     }
 
@@ -325,6 +372,8 @@ final class PlaybackModel: ObservableObject {
 
     func showLibrary() {
         guard !isTrimming else { return }
+        videoLoadTask?.cancel()
+        previewEnd = nil
         saveTask?.cancel()
         saveNow()
         player.pause()
@@ -348,7 +397,10 @@ final class PlaybackModel: ObservableObject {
             if solve.trimmedAt != nil {
                 try? trimStore.discardTrimmedFile(at: URL(fileURLWithPath: solve.videoPath))
             }
-            importMessage = "Removed \(solve.displayName). Your video file was kept."
+            let split = extractedSolves(of: solve.id).count
+            importMessage = solve.isRecording == true && split > 0
+                ? "Removed the recording \(solve.displayName). Its \(split) solves stay in the library."
+                : "Removed \(solve.displayName). Your video file was kept."
         } catch { importMessage = "Could not remove \(solve.displayName): \(error.localizedDescription)" }
     }
 
@@ -1028,6 +1080,10 @@ final class PlaybackModel: ObservableObject {
         let total = item.duration.seconds
         position = current.isFinite ? max(0, current) : 0
         duration = total.isFinite ? max(0, total) : 0
+        if let end = previewEnd, !isSeeking, !isScrubbing, position >= end {
+            player.pause()
+            previewEnd = nil
+        }
         if let loop = loopRange, isReady, !isSeeking, !isScrubbing,
            reachedEnd || (player.rate != 0 && position >= loop.upperBound) {
             reachedEnd = false
@@ -1041,6 +1097,273 @@ final class PlaybackModel: ObservableObject {
         if item.status == .failed, errorMessage == nil {
             errorMessage = item.error?.localizedDescription ?? "This video could not be played."
         }
+    }
+
+    // MARK: - Splitting a long recording into solves
+
+    /// A zero-based, copy-free view of one range of the source (also used for thumbnails).
+    static func clipAsset(source: URL, range: RecordingRange) async throws -> AVMutableComposition {
+        let asset = AVURLAsset(url: source)
+        let total = try await asset.load(.duration).seconds
+        guard range.isValid(duration: total + 0.001) else {
+            throw NSError(domain: "Cubelyze", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "The recording no longer contains this solve's range."])
+        }
+        let composition = AVMutableComposition()
+        let timeRange = CMTimeRange(start: CMTime(seconds: range.start, preferredTimescale: 60_000),
+                                    duration: CMTime(seconds: min(range.duration, total - range.start), preferredTimescale: 60_000))
+        let video = try await asset.loadTracks(withMediaType: .video)
+        guard !video.isEmpty else {
+            throw NSError(domain: "Cubelyze", code: 2, userInfo: [NSLocalizedDescriptionKey: "The recording has no video track."])
+        }
+        for track in video + (try await asset.loadTracks(withMediaType: .audio)) {
+            guard let output = composition.addMutableTrack(withMediaType: track.mediaType,
+                                                            preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
+            try output.insertTimeRange(timeRange, of: track, at: .zero)
+            if track.mediaType == .video { output.preferredTransform = try await track.load(.preferredTransform) }
+        }
+        return composition
+    }
+
+    func chooseRecording() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.prompt = "Split"
+        panel.message = "Choose a long recording with several solves"
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in await self?.importRecording(url) }
+        }
+    }
+
+    func importRecording(_ url: URL) async {
+        let file = url.standardizedFileURL
+        if let existing = recordings.first(where: { analysisStore.resolveVideoURL(for: $0).standardizedFileURL == file }) {
+            openSolve(existing)
+            return
+        }
+        let scoped = file.startAccessingSecurityScopedResource()
+        defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        var recording = Solve(videoPath: file.path, videoBookmark: analysisStore.bookmark(for: file),
+                              recordedAt: await Self.recordingDate(for: file))
+        recording.isRecording = true
+        do {
+            try analysisStore.save(recording)
+            solves.append(recording)
+            solves.sort { $0.recordedAt > $1.recordedAt }
+            openSolve(recording)
+        } catch { errorMessage = "Could not save recording: \(error.localizedDescription)" }
+    }
+
+    /// Turns a library video into a recording to split. An unreviewed entry is converted in place;
+    /// one with analysis is kept and a separate recording entry is added for the same file.
+    func splitIntoSolves(_ solve: Solve) {
+        guard !isTrimming, solve.isRecording != true, solve.sourceRange == nil else { return }
+        let untouched = solve.segments.isEmpty && solve.annotations.isEmpty && solve.pendingSegment == nil
+            && solve.pendingAnnotation == nil && solve.trimmedAt == nil
+        guard untouched, let index = solves.firstIndex(where: { $0.id == solve.id }) else {
+            Task { await importRecording(analysisStore.resolveVideoURL(for: solve)) }
+            return
+        }
+        if selectedSolveID == solve.id { saveTask?.cancel(); saveNow() }
+        var recording = solves[index]
+        recording.isRecording = true
+        recording.lastPosition = nil
+        do {
+            try analysisStore.save(recording)
+            solves[index] = recording
+            openSolve(recording)
+        } catch { importMessage = "Could not convert \(solve.displayName): \(error.localizedDescription)" }
+    }
+
+    /// From a split solve back to its recording, with that solve selected.
+    func openSourceRecording(of solve: Solve) {
+        guard let source = solves.first(where: { $0.id == solve.sourceRecordingID }) else { return }
+        openSolve(source)
+        if let range = solve.sourceRange {
+            selectedExtractionID = solve.id
+            restorePosition = range.start
+        }
+    }
+
+    func markExtractionStart() {
+        guard isExtracting, isReady, let index = solves.firstIndex(where: { $0.id == selectedSolveID }) else { return }
+        let time = player.currentTime().seconds
+        guard time.isFinite, time < duration else { return }
+        if let inside = extractedSolves.firstIndex(where: { $0.sourceRange!.start <= time && time < $0.sourceRange!.end }) {
+            extractionMessage = "That is inside solve \(inside + 1). Move past it to start another."
+            return
+        }
+        let previous = solves[index].pendingExtractionStart
+        solves[index].pendingExtractionStart = time
+        registerPendingStartUndo(previous)
+        extractionMessage = nil
+        previewEnd = nil
+        scheduleSave()
+    }
+
+    func cancelExtractionStart() {
+        guard isExtracting, let index = solves.firstIndex(where: { $0.id == selectedSolveID }),
+              let previous = solves[index].pendingExtractionStart else { return }
+        solves[index].pendingExtractionStart = nil
+        registerPendingStartUndo(previous)
+        scheduleSave()
+    }
+
+    private func registerPendingStartUndo(_ previous: Double?) {
+        let recordingID = selectedSolveID
+        let manager = NSApp?.keyWindow?.undoManager
+        manager?.registerUndo(withTarget: self) { model in
+            MainActor.assumeIsolated {
+                guard model.selectedSolveID == recordingID,
+                      let index = model.solves.firstIndex(where: { $0.id == recordingID }) else { return }
+                let current = model.solves[index].pendingExtractionStart
+                model.solves[index].pendingExtractionStart = previous
+                model.registerPendingStartUndo(current)
+                model.scheduleSave()
+            }
+        }
+        manager?.setActionName("Mark Start")
+    }
+
+    func markExtractionEnd() {
+        guard isExtracting, isReady, let source = selectedSolve else { return }
+        guard let start = pendingExtractionStart else {
+            extractionMessage = "Press I where a solve starts, then O where it ends."
+            return
+        }
+        let range = RecordingRange(start: start, end: player.currentTime().seconds)
+        guard range.isValid(duration: duration, excluding: extractedSolves.compactMap(\.sourceRange)) else {
+            extractionMessage = range.end <= range.start ? "The end must come after the start."
+                : "A solve cannot overlap another one."
+            return
+        }
+        var solve = Solve(videoPath: source.videoPath, videoBookmark: source.videoBookmark,
+                          recordedAt: source.recordedAt.addingTimeInterval(start),
+                          methodTemplate: extractedSolves.last { $0.sourceRange!.start < start }?.methodTemplate)
+        solve.sourceRecordingID = source.id
+        solve.sourceRange = range
+        do {
+            try analysisStore.save(solve)
+            insert(solve)
+            selectedExtractionID = solve.id
+            registerExtractionUndo(solve, replacement: nil, name: "Mark Solve")
+            if let index = solves.firstIndex(where: { $0.id == source.id }) { solves[index].pendingExtractionStart = nil }
+            scheduleSave()
+            let number = (extractedSolves.firstIndex { $0.id == solve.id } ?? 0) + 1
+            extractionMessage = "Solve \(number) added (\(PlaybackModel.timestamp(range.duration))). Press I at the next start."
+        } catch { extractionMessage = "Could not save solve: \(error.localizedDescription)" }
+    }
+
+    private func insert(_ solve: Solve) {
+        solves.removeAll { $0.id == solve.id }
+        solves.append(solve)
+        solves.sort { $0.recordedAt > $1.recordedAt }
+    }
+
+    /// Undo swaps `current` (present now) for `replacement`; either may be nil.
+    private func registerExtractionUndo(_ current: Solve?, replacement: Solve?, name: String) {
+        let recordingID = selectedSolveID
+        let manager = NSApp?.keyWindow?.undoManager
+        manager?.registerUndo(withTarget: self) { model in
+            MainActor.assumeIsolated {
+                guard model.selectedSolveID == recordingID else { return }
+                do {
+                    if let replacement { try model.analysisStore.save(replacement) }
+                    else if let current { try model.analysisStore.delete(current) }
+                    if let current { model.solves.removeAll { $0.id == current.id } }
+                    if let replacement { model.insert(replacement) }
+                    model.selectedExtractionID = replacement?.id
+                    model.registerExtractionUndo(replacement, replacement: current, name: name)
+                    model.extractionMessage = nil
+                } catch { model.extractionMessage = "Could not undo: \(error.localizedDescription)" }
+            }
+        }
+        manager?.setActionName(name)
+    }
+
+    /// Latest local time used by a split solve's analysis; its range must keep covering it.
+    private func analysisExtent(_ solve: Solve) -> Double? {
+        let times = solve.segments.map(\.end) + solve.annotations.map { $0.timing.end ?? $0.timing.start }
+            + [solve.pendingSegment?.start, solve.pendingAnnotation?.start].compactMap { $0 }
+        return times.max()
+    }
+
+    @discardableResult
+    func resizeExtraction(_ solve: Solve, start: Double, end: Double, commit: Bool = true) -> Bool {
+        guard isExtracting, let index = solves.firstIndex(where: { $0.id == solve.id }),
+              solves[index].sourceRecordingID == selectedSolveID, let original = solves[index].sourceRange else { return false }
+        let range = RecordingRange(start: start, end: end)
+        guard range.isValid(duration: duration, excluding: extractedSolves.filter { $0.id != solve.id }.compactMap(\.sourceRange))
+        else { return false }
+        // Analysis uses local time from the range start, so once it exists only the end may move,
+        // and never before the last thing analyzed.
+        if let extent = analysisExtent(solves[index]) {
+            guard abs(start - original.start) < 0.0005, end - start >= extent else {
+                extractionMessage = "This solve has analysis: only its end can move, and not before \(PlaybackModel.timestamp(original.start + extent))."
+                return false
+            }
+        }
+        guard commit else { return true }
+        let before = solves[index]
+        var updated = before
+        updated.sourceRange = range
+        if abs(start - original.start) >= 0.0005 { updated.lastPosition = nil }
+        updated.recordedAt = (selectedSolve?.recordedAt ?? before.recordedAt).addingTimeInterval(start)
+        do {
+            try analysisStore.save(updated)
+            insert(updated)
+            registerExtractionUndo(updated, replacement: before, name: "Resize Solve")
+            extractionMessage = nil
+        } catch { extractionMessage = "Could not resize solve: \(error.localizedDescription)" }
+        return true
+    }
+
+    func deleteExtraction(_ solve: Solve) {
+        guard isExtracting, solve.sourceRecordingID == selectedSolveID,
+              let current = solves.first(where: { $0.id == solve.id }) else { return }
+        do {
+            try analysisStore.delete(current)
+            solves.removeAll { $0.id == current.id }
+            registerExtractionUndo(nil, replacement: current, name: "Delete Solve")
+            if selectedExtractionID == current.id { selectedExtractionID = nil }
+            extractionMessage = "Solve deleted. ⌘Z restores it with its analysis."
+        } catch { extractionMessage = "Could not delete solve: \(error.localizedDescription)" }
+    }
+
+    func selectExtraction(_ solve: Solve?, preview: Bool = false) {
+        selectedExtractionID = solve?.id
+        previewEnd = nil
+        guard let range = solve?.sourceRange else { return }
+        player.pause()
+        playAfterSeek = false
+        seek(to: range.start)
+        if preview {
+            previewEnd = range.end
+            playAfterSeek = true
+        }
+        refresh()
+    }
+
+    /// Plays only the selected solve's range (P).
+    func previewSelectedExtraction() {
+        selectExtraction(selectedExtraction ?? extractedSolves.first { $0.sourceRange!.start <= position && position < $0.sourceRange!.end },
+                         preview: true)
+    }
+
+    func adjacentExtraction(_ offset: Int) {
+        let ranges = extractedSolves
+        guard !ranges.isEmpty else { return }
+        let current = ranges.firstIndex { $0.id == selectedExtractionID }
+            ?? (offset > 0 ? (ranges.lastIndex { $0.sourceRange!.start <= position } ?? -1)
+                           : (ranges.firstIndex { $0.sourceRange!.end >= position } ?? ranges.count))
+        selectExtraction(ranges[min(ranges.count - 1, max(0, current + offset))])
+    }
+
+    func analyzeSelectedExtraction() {
+        if let solve = selectedExtraction { openSolve(solve) }
     }
 
     static func timestamp(_ seconds: Double) -> String {

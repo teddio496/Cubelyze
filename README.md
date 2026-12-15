@@ -30,7 +30,9 @@ xcode-select --install
 There are no Swift Package Manager, CocoaPods, Homebrew, or other third-party
 dependencies to install. The build commands below check the app; `sh scripts/test-phase-templates.sh`
 checks phase progression and persistence compatibility. Run
-`sh scripts/test-issue-tags.sh` for annotation tag checks.
+`sh scripts/test-issue-tags.sh` for annotation tag checks and
+`sh scripts/test-recording.sh` for recording splitting; `sh scripts/test-recording-playback.sh`
+also exercises live extraction and playback.
 
 ## Run
 
@@ -46,7 +48,7 @@ a video with a macOS-supported codec. A solve opens paused at its saved playhead
 
 One toolbar row holds search (name, scramble, or method), status filters
 (All / Unreviewed / In progress / Complete / Missing), library totals (count,
-completed, best, mean) and **Import…**. Each row shows a thumbnail, recording
+completed, best, mean), **Split Recording…** and **Import…**. Each row shows a thumbnail, recording
 time and method, a phase-split bar drawn to a shared time scale so solves can be
 compared at a glance, tagged-case progress (e.g. `4/6`), event count, status
 and final time. Right-click a row to open it, show its video in Finder, relink
@@ -57,6 +59,40 @@ Switch the toolbar from **Solves** to **Cases** for a sortable table of every
 tagged case across the library: count, mean, best and worst phase time, and
 pauses that started inside those phases. It opens sorted slowest first.
 Double-click a case to open its slowest occurrence with that phase selected.
+
+## Split a long recording
+
+If you record a whole practice session as one video, choose **Split Recording…**
+(⇧⌘O), or right-click an imported video and choose **Split into Solves…**. The
+split workspace shows the whole recording on one timeline. Mark each solve
+there and it is added to the library at once. Nothing is copied or re-encoded:
+each solve stores only its range of the recording, and the recording file is
+never changed.
+
+| Key | Action |
+| --- | --- |
+| I / O | Mark a solve's start / end at the playhead (the strip button does the same) |
+| Esc | Cancel an open start, then deselect |
+| Space, ← / →, ⇧← / ⇧→, ⌥← / ⌥→ | Play / pause, frame, 1 s, 5 s |
+| [ / ] | Select previous / next solve |
+| P | Preview: play only the selected solve |
+| ↩ | Analyze the selected solve |
+| ⌫ | Delete the selected solve (⌘Z restores it) |
+
+Speeds go up to 8× to skip idle time. Click or drag the ruler or the empty lane
+to scrub, and drag a solve's edges to adjust it. Solves cannot overlap. Once a
+solve has phases or events, its start is locked, because its analysis is timed
+from there. Its end can still move, but not before the last analyzed moment.
+The list on the right (⌥⌘I) shows each solve's start, length, final time and
+review status. Double-click to analyze, or right-click to preview or delete.
+
+A split solve is an ordinary solve with its own phases, events, cases, scramble
+and statistics; review shows it as a standalone video starting at 0. Its
+library name is the recording name plus where it starts (`session · 12:34`).
+The scissors button in its header returns to the recording. **Recordings** in
+the library toolbar lists each recording with its solve count. Relinking a
+moved recording relinks all of its solves. Removing a recording keeps the
+solves already split from it. Trimming does not apply to split solves.
 
 ## Review
 

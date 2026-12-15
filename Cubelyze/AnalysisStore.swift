@@ -1,8 +1,13 @@
 import Foundation
 
 struct AnalysisStore {
+    /// Tests pass a temporary folder; the app uses Application Support.
+    private let directory: URL?
+    init(directory: URL? = nil) { self.directory = directory }
+
     private var solvesDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        if let directory { return directory }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Cubelyze/Solves", isDirectory: true)
     }
 

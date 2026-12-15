@@ -185,6 +185,14 @@ struct Solve: Identifiable, Codable {
     let id: UUID
     var videoPath: String
     var videoBookmark: Data?
+    /// A long practice recording that solves are split from; not itself a solve.
+    var isRecording: Bool?
+    /// For a solve split from a recording: that recording and the solve's range in it.
+    /// The solve's own analysis uses local time, starting at 0 at `sourceRange.start`.
+    var sourceRecordingID: UUID?
+    var sourceRange: RecordingRange?
+    /// For a recording: a solve start marked but not yet closed.
+    var pendingExtractionStart: Double?
     var recordedAt: Date
     let importedAt: Date
     var scramble: String?
@@ -219,12 +227,32 @@ struct Solve: Identifiable, Codable {
     var filename: String { URL(fileURLWithPath: videoPath).lastPathComponent }
     var displayName: String {
         let name = URL(fileURLWithPath: videoPath).deletingPathExtension().lastPathComponent
+        if let sourceRange { return name + " · " + Self.clock(sourceRange.start) }
         if let range = name.range(of: "-trimmed-") { return String(name[..<range.lowerBound]) + " (trimmed)" }
         return name
+    }
+    var isExtracted: Bool { sourceRange != nil }
+    static func clock(_ time: Double) -> String {
+        let total = Int(max(0, time.isFinite ? time : 0))
+        return total >= 3600 ? String(format: "%d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
+            : String(format: "%d:%02d", total / 60, total % 60)
     }
     var completedDuration: Double? {
         guard pendingSegment == nil, phaseTemplate.isComplete(segments),
               let first = segments.first, let last = segments.last else { return nil }
         return max(0, last.end - first.start)
+    }
+}
+
+/// A solve's span inside a source recording, in recording time. Ranges of one recording never overlap.
+struct RecordingRange: Codable, Equatable {
+    var start: Double
+    var end: Double
+    var duration: Double { end - start }
+
+    func isValid(duration: Double, excluding others: [RecordingRange] = []) -> Bool {
+        start.isFinite && end.isFinite && duration.isFinite && start >= 0
+            && end <= duration && end - start >= 0.001
+            && others.allSatisfy { end <= $0.start || start >= $0.end }
     }
 }

@@ -9,6 +9,8 @@ struct ContentView: View {
         Group {
             if playback.selectedSolveID == nil {
                 SolveLibrary(playback: playback)
+            } else if playback.isExtracting {
+                RecordingSplitView(playback: playback)
             } else {
                 ReviewScreen(playback: playback)
             }
@@ -40,7 +42,7 @@ private extension Solve {
     var taggedCount: Int { taggableSegments.filter { $0.caseSelection != nil }.count }
 }
 
-private func seconds(_ value: Double) -> String { String(format: "%.2f", max(0, value)) }
+func seconds(_ value: Double) -> String { String(format: "%.2f", max(0, value)) }
 
 /// Proportional phase strip, used in library rows and the solve summary.
 private struct PhaseSplitBar: View {
@@ -67,7 +69,25 @@ private struct PhaseSplitBar: View {
     }
 }
 
-private struct StatusDot: View {
+/// Status text floating over the footage, so messages never shift the timeline.
+struct StatusChip: View {
+    let message: String?
+    var isError = false
+
+    var body: some View {
+        if let message {
+            Text(message).font(.caption)
+                .foregroundStyle(isError || message.hasPrefix("Could not") ? Color.red : Color.primary)
+                .lineLimit(2)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                .padding(8)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+struct StatusDot: View {
     let color: Color
     var body: some View { Circle().fill(color).frame(width: 6, height: 6) }
 }
@@ -91,7 +111,7 @@ private struct SolveLibrary: View {
         switch status { case "Complete": return .green; case "In progress": return .orange; case "Missing": return .red; default: return .secondary }
     }
     private var filtered: [Solve] {
-        playback.solves.filter { solve in
+        playback.librarySolves.filter { solve in
             (query.isEmpty || solve.filename.localizedStandardContains(query) || solve.scramble?.localizedStandardContains(query) == true
                 || solve.phaseTemplate.title.localizedStandardContains(query))
                 && (filter == "All" || status(solve) == filter)
@@ -101,11 +121,11 @@ private struct SolveLibrary: View {
         Array(Set(filtered.map { Calendar.current.startOfDay(for: $0.recordedAt) })).sorted(by: >)
     }
     private var longest: Double {
-        playback.solves.map { $0.segments.reduce(0) { $0 + max(0, $1.duration) } }.max() ?? 0
+        playback.librarySolves.map { $0.segments.reduce(0) { $0 + max(0, $1.duration) } }.max() ?? 0
     }
     private var summary: String {
         let times = playback.completedSolveDurations
-        var parts = ["\(playback.solves.count) solves", "\(times.count) complete"]
+        var parts = ["\(playback.librarySolves.count) solves", "\(times.count) complete"]
         if let best = times.min() {
             parts.append("best \(seconds(best))")
             parts.append("mean \(seconds(times.reduce(0, +) / Double(times.count)))")
@@ -119,9 +139,10 @@ private struct SolveLibrary: View {
                 Picker("View", selection: $mode) {
                     Text("Solves").tag("Solves")
                     Text("Cases").tag("Cases")
+                    Text("Recordings").tag("Recordings")
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
-                    .help("Solves, or per-case statistics across all tagged phases")
-                TextField(mode == "Cases" ? "Search cases" : "Search name, scramble, method", text: $query)
+                    .help("Solves, per-case statistics, or long recordings split into solves")
+                TextField(mode == "Cases" ? "Search cases" : mode == "Recordings" ? "Search recordings" : "Search name, scramble, method", text: $query)
                     .textFieldStyle(.roundedBorder).frame(minWidth: 160, maxWidth: 280)
                 if mode == "Solves" {
                     Picker("Status", selection: $filter) {
@@ -130,6 +151,8 @@ private struct SolveLibrary: View {
                 }
                 Spacer(minLength: 4)
                 Text(summary).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                Button("Split Recording…", action: playback.chooseRecording).keyboardShortcut("o", modifiers: [.command, .shift])
+                    .help("Cut one long practice video into solves without copying it (⇧⌘O)")
                 Button("Import…", action: playback.chooseVideo).keyboardShortcut("o")
                     .help("Import solve videos (⌘O). You can also drop videos here.")
             }
@@ -142,8 +165,10 @@ private struct SolveLibrary: View {
             Divider()
             if mode == "Cases" {
                 CaseStatsView(playback: playback, query: query)
+            } else if mode == "Recordings" {
+                recordingList
             } else if filtered.isEmpty {
-                Text(playback.solves.isEmpty ? "Drop solve videos here or press ⌘O" : "No matching solves")
+                Text(playback.librarySolves.isEmpty ? "Drop solve videos here or press ⌘O" : "No matching solves")
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
@@ -173,7 +198,9 @@ private struct SolveLibrary: View {
             Button("Remove", role: .destructive) { if let removing { playback.removeSolve(removing) }; removing = nil }
             Button("Cancel", role: .cancel) { removing = nil }
         } message: {
-            Text("Its phases, events, tags and cases are deleted. The video file stays where it is.")
+            Text(removing?.isRecording == true
+                 ? "Solves already split from it stay in the library. The video file stays where it is."
+                 : "Its phases, events, tags and cases are deleted. The video file stays where it is.")
         }
     }
 
@@ -214,8 +241,64 @@ private struct SolveLibrary: View {
                 NSWorkspace.shared.activateFileViewerSelecting([playback.thumbnailURL(for: solve)])
             }.disabled(!playback.videoExists(for: solve))
             Button("Relink Video…") { playback.relinkVideo(for: solve) }
+            if solve.isExtracted {
+                Button("Open Recording") { playback.openSourceRecording(of: solve) }
+            } else {
+                Button("Split into Solves…") { playback.splitIntoSolves(solve) }
+                    .help("For a video with several solves: cut it into solves without copying it")
+            }
             Divider()
             Button("Remove from Library…", role: .destructive) { removing = solve }
+        }
+    }
+
+    private var recordingList: some View {
+        let recordings = playback.recordings.filter {
+            query.isEmpty || $0.filename.localizedStandardContains(query)
+        }
+        return Group {
+            if recordings.isEmpty {
+                Text(playback.recordings.isEmpty ? "Split Recording… (⇧⌘O) cuts one long practice video into solves" : "No matching recordings")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(recordings) { recording in
+                    let split = playback.extractedSolves(of: recording.id)
+                    let reviewed = split.filter { !$0.segments.isEmpty || !$0.annotations.isEmpty }.count
+                    Button { playback.openSolve(recording) } label: {
+                        HStack(spacing: 10) {
+                            SolveThumbnail(playback: playback, solve: recording)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(recording.displayName).lineLimit(1)
+                                Text(recording.recordedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if recording.pendingExtractionStart != nil {
+                                Text("start marked").font(.caption).foregroundStyle(.orange)
+                            }
+                            Text("\(split.count) solve\(split.count == 1 ? "" : "s")").font(.caption).monospacedDigit()
+                            Text("\(reviewed) reviewed").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                .frame(width: 72, alignment: .trailing)
+                            if !playback.videoExists(for: recording) {
+                                HStack(spacing: 4) { StatusDot(color: .red); Text("Missing").font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Open") { playback.openSolve(recording) }
+                        Button("Show Video in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([playback.thumbnailURL(for: recording)])
+                        }.disabled(!playback.videoExists(for: recording))
+                        Button("Relink Video…") { playback.relinkVideo(for: recording) }
+                        Divider()
+                        Button("Remove Recording…", role: .destructive) { removing = recording }
+                    }
+                }
+                .listStyle(.plain)
+                .environment(\.defaultMinListRowHeight, 34)
+            }
         }
     }
 }
@@ -245,7 +328,7 @@ private struct CaseStatsView: View {
 
     private var rows: [Row] {
         var grouped: [String: [Occurrence]] = [:]
-        for solve in playback.solves {
+        for solve in playback.librarySolves {
             for segment in solve.segments {
                 guard let id = segment.caseSelection?.caseID, CaseCatalog.find(id) != nil else { continue }
                 grouped[id, default: []].append(Occurrence(solve: solve, segment: segment))
@@ -298,7 +381,7 @@ private struct CaseStatsView: View {
     }
 }
 
-private struct SolveThumbnail: View {
+struct SolveThumbnail: View {
     @ObservedObject var playback: PlaybackModel
     let solve: Solve
     @State private var image: NSImage?
@@ -314,7 +397,8 @@ private struct SolveThumbnail: View {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 96, height: 54)
-            if let result = try? await generator.image(at: CMTime(seconds: solve.segments.first?.start ?? 0, preferredTimescale: 600)) {
+            let time = (solve.sourceRange?.start ?? 0) + (solve.segments.first?.start ?? 0)
+            if let result = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)) {
                 image = NSImage(cgImage: result.image, size: .zero)
             }
         }
@@ -339,14 +423,13 @@ private struct ReviewScreen: View {
                 VStack(spacing: 0) {
                     AnalysisVideoView(playback: playback)
                         .frame(minHeight: 150, maxHeight: .infinity)
+                        .overlay(alignment: .bottomLeading) {
+                            StatusChip(message: playback.errorMessage ?? playback.saveMessage
+                                       ?? playback.annotationMessage ?? playback.segmentMessage,
+                                       isError: playback.errorMessage != nil)
+                        }
                     ControlStrip(playback: playback, zoom: $zoom, focusPlayhead: $focusPlayhead)
                     ReviewTimeline(playback: playback, zoom: $zoom, focusPlayhead: $focusPlayhead)
-                    if let message = playback.errorMessage ?? playback.saveMessage ?? playback.annotationMessage ?? playback.segmentMessage {
-                        Text(message).font(.caption)
-                            .foregroundStyle(message.hasPrefix("Could not") || playback.errorMessage != nil ? Color.red : Color.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 8).padding(.bottom, 4)
-                    }
                 }
                 .frame(minWidth: 540)
                 if showsInspector {
@@ -389,6 +472,10 @@ private struct ReviewScreen: View {
             Text(playback.selectedSolve?.displayName ?? playback.filename ?? "")
                 .fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
             Text(playback.phaseTemplate.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if let solve = playback.selectedSolve, solve.isExtracted {
+                Button { playback.openSourceRecording(of: solve) } label: { Image(systemName: "scissors") }
+                    .help("Back to the recording this solve was split from")
+            }
             if let solve = playback.selectedSolve, !playback.videoExists(for: solve) {
                 Button("Relink Video…") { playback.relinkVideo(for: solve) }.foregroundStyle(.red)
             }
@@ -405,7 +492,7 @@ private struct ReviewScreen: View {
                 if playback.canUndoTrim {
                     Button("Undo Trim") { playback.undoTrim() }
                     Button("Delete Original Video…") { confirmsDeleteOriginal = true }
-                } else {
+                } else if playback.selectedSolve?.isExtracted != true {
                     Button("Trim Video to Solve…") { confirmsTrim = true }.disabled(playback.trimRange == nil)
                 }
             } label: { Image(systemName: "ellipsis.circle") }
@@ -417,7 +504,7 @@ private struct ReviewScreen: View {
     }
 }
 
-private struct AnalysisVideoView: View {
+struct AnalysisVideoView: View {
     @ObservedObject var playback: PlaybackModel
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
@@ -638,18 +725,6 @@ private struct ReviewTimeline: View {
         return width * min(1, max(0, time / playback.duration))
     }
 
-    private func tickStep(width: CGFloat) -> Double {
-        guard playback.duration > 0 else { return 1 }
-        let perSecond = Double(width) / playback.duration
-        return [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].first { $0 * perSecond >= 64 } ?? 1200
-    }
-
-    private func tickLabel(_ time: Double, step: Double) -> String {
-        let minutes = Int(time) / 60
-        let rest = time - Double(minutes * 60)
-        return step < 1 ? String(format: "%d:%04.1f", minutes, rest) : String(format: "%d:%02d", minutes, Int(rest.rounded()))
-    }
-
     private func pointClusters(width: CGFloat) -> [[VideoAnnotation]] {
         let grouped = Dictionary(grouping: playback.annotations.filter { $0.timing.end == nil }) {
             Int(x($0.timing.start, width: width) / 14)
@@ -704,28 +779,7 @@ private struct ReviewTimeline: View {
     }
 
     private func ruler(width: CGFloat) -> some View {
-        let step = tickStep(width: width)
-        let count = playback.duration > 0 ? Int(playback.duration / step) : 0
-        return ZStack(alignment: .topLeading) {
-            Rectangle().fill(Color.secondary.opacity(0.08))
-            Rectangle().fill(Color.accentColor.opacity(0.25))
-                .frame(width: x(displayedPosition, width: width))
-            ForEach(0...max(0, count), id: \.self) { index in
-                let time = Double(index) * step
-                HStack(spacing: 2) {
-                    Rectangle().fill(Color.secondary.opacity(0.5)).frame(width: 1, height: rulerHeight)
-                    Text(tickLabel(time, step: step)).font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
-                }
-                .offset(x: x(time, width: width))
-            }
-        }
-        .frame(width: width, height: rulerHeight, alignment: .leading)
-        .clipped()
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { playback.scrub(to: min(1, max(0, $0.location.x / width)) * playback.duration) }
-            .onEnded { playback.endScrubbing(at: min(1, max(0, $0.location.x / width)) * playback.duration) })
-        .help("Click or drag to scrub")
+        TimelineRuler(playback: playback, width: width, height: rulerHeight)
     }
 
     private func phaseLane(width: CGFloat) -> some View {
@@ -1259,7 +1313,7 @@ struct FlowLayout: Layout {
 
 // MARK: - Player and keyboard
 
-private struct PlayerView: NSViewRepresentable {
+struct PlayerView: NSViewRepresentable {
     let playback: PlaybackModel
 
     func makeCoordinator() -> Coordinator { Coordinator(playback: playback) }
@@ -1299,6 +1353,32 @@ private struct PlayerView: NSViewRepresentable {
                       !(window.firstResponder is NSTextView) else { return event }
                 let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
                 let model = self.playback
+                if model.isExtracting {
+                    switch (event.keyCode, modifiers) {
+                    case (34, []): if !event.isARepeat { model.markExtractionStart() }      // I
+                    case (31, []): if !event.isARepeat { model.markExtractionEnd() }        // O
+                    case (35, []): if !event.isARepeat { model.previewSelectedExtraction() } // P
+                    case (36, []), (76, []): model.analyzeSelectedExtraction()               // Return
+                    case (33, []): model.adjacentExtraction(-1)                              // [
+                    case (30, []): model.adjacentExtraction(1)                               // ]
+                    case (51, []), (117, []):                                                // ⌫ / ⌦
+                        guard let solve = model.selectedExtraction else { return event }
+                        model.deleteExtraction(solve)
+                    case (53, []):                                                           // Esc
+                        if model.pendingExtractionStart != nil { model.cancelExtractionStart() }
+                        else if model.selectedExtractionID != nil { model.selectExtraction(nil) }
+                        else { return event }
+                    case (49, []): if !event.isARepeat { model.togglePlayback() }
+                    case (123, []): model.stepFrame(by: -1)
+                    case (124, []): model.stepFrame(by: 1)
+                    case (123, .shift): model.seek(by: -1)
+                    case (124, .shift): model.seek(by: 1)
+                    case (123, .option): model.seek(by: -5)
+                    case (124, .option): model.seek(by: 5)
+                    default: return event
+                    }
+                    return nil
+                }
                 if (modifiers == .shift && event.keyCode == 45) || (modifiers.isEmpty && event.keyCode == 46) {
                     if !event.isARepeat { model.markNextSegmentBoundary() }   // ⇧N or M
                     return nil

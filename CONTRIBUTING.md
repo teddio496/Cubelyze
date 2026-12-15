@@ -23,6 +23,8 @@ Cubelyze scheme on My Mac.
 - Build with `sh scripts/build.sh` before submitting.
 - Run `sh scripts/test-phase-templates.sh` for phase progression and persistence
   compatibility changes, and `sh scripts/test-issue-tags.sh` for annotation tags.
+  Run `sh scripts/test-recording.sh` (and, with working video playback,
+  `sh scripts/test-recording-playback.sh`) for recording splitting changes.
   Manually exercise affected video-review workflows.
 - For case catalog or visual case-tagging changes, run
   `sh scripts/test-case-catalog.sh` and follow the physical-cube and UI review
