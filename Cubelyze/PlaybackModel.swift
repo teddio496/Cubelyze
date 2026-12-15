@@ -29,6 +29,9 @@ final class PlaybackModel: ObservableObject {
     @Published private(set) var selectedSolveID: UUID?
     @Published private(set) var importMessage: String?
     @Published private(set) var isTrimming = false
+    /// Incremented to ask the case picker to focus its search field (C key).
+    @Published private(set) var caseSearchRequest = 0
+    @Published private(set) var loopRange: ClosedRange<Double>?
     @Published var showsAnalysisOverlay: Bool =
         UserDefaults.standard.object(forKey: "ShowsAnalysisOverlay") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showsAnalysisOverlay, forKey: "ShowsAnalysisOverlay") }
@@ -282,8 +285,9 @@ final class PlaybackModel: ObservableObject {
         filename = solve.filename
         annotations = solve.annotations
         selectedAnnotationID = nil
-        pendingAnnotation = nil
+        pendingAnnotation = solve.pendingAnnotation
         annotationMessage = nil
+        loopRange = nil
         segments = solve.segments
         selectedSegmentID = nil
         pendingSegment = solve.pendingSegment
@@ -305,6 +309,14 @@ final class PlaybackModel: ObservableObject {
         // Review opens paused; restore the saved playhead when the asset is ready.
     }
 
+    /// Opens a solve with one phase selected and the playhead at its start.
+    func openSolve(_ solve: Solve, focusing segmentID: UUID) {
+        openSolve(solve)
+        guard let segment = segments.first(where: { $0.id == segmentID }) else { return }
+        restorePosition = segment.start
+        selectSegment(segment, seek: false)
+    }
+
     func showLibrary() {
         guard !isTrimming else { return }
         saveTask?.cancel()
@@ -316,8 +328,18 @@ final class PlaybackModel: ObservableObject {
         videoURL = nil
         selectedSolveID = nil
         filename = nil
+        loopRange = nil
         isReady = false
         isPlaying = false
+    }
+
+    func removeSolve(_ solve: Solve) {
+        guard !isTrimming, solve.id != selectedSolveID, undoableTrims[solve.id] == nil else { return }
+        do {
+            try analysisStore.delete(solve)
+            solves.removeAll { $0.id == solve.id }
+            importMessage = "Removed \(solve.displayName). Its video file was kept."
+        } catch { importMessage = "Could not remove \(solve.displayName): \(error.localizedDescription)" }
     }
 
     func trimCompletedSolve() async {
@@ -484,6 +506,7 @@ final class PlaybackModel: ObservableObject {
                     return
                 }
                 timing = .interval(start: pending.start, end: time)
+                recordUndo("Add \(category.title)")
                 pendingAnnotation = nil
             } else {
                 pendingAnnotation = PendingAnnotation(category: category, start: max(0, time))
@@ -494,6 +517,7 @@ final class PlaybackModel: ObservableObject {
         } else {
             timing = .point(max(0, time))
         }
+        if !category.isInterval { recordUndo("Add \(category.title)") }
         let annotation = VideoAnnotation(timing: timing, category: category)
         let index = annotations.firstIndex { $0.timing.start > timing.start } ?? annotations.endIndex
         annotations.insert(annotation, at: index)
@@ -605,6 +629,19 @@ final class PlaybackModel: ObservableObject {
         scheduleSave()
     }
 
+    func setSegmentCase(id: UUID, selection: SolveCaseSelection?) {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return }
+        if let selection {
+            guard CaseCatalog.cases(for: segments[index].type.id).contains(where: { $0.id == selection.caseID }),
+                  selection.recognitionTurns.map({ (0..<4).contains($0) }) ?? true,
+                  selection.slot.map({ ["FR", "FL", "BR", "BL"].contains($0) }) ?? true else { return }
+        }
+        guard segments[index].caseSelection != selection else { return }
+        recordUndo("Change Cube Case")
+        segments[index].caseSelection = selection
+        scheduleSave()
+    }
+
     func updateSegment(_ segment: SolveSegment, start: Double, end: Double, caseLabel: String) -> Bool {
         guard start.isFinite, end.isFinite, start >= 0, end > start,
               end <= duration, let index = segments.firstIndex(where: { $0.id == segment.id }) else {
@@ -671,6 +708,57 @@ final class PlaybackModel: ObservableObject {
         pendingSegment = PendingSegment(type: segment.type, start: restart)
         segmentMessage = "Deleted \(segment.type.title) and later segments; mark \(segment.type.title) end again."
         scheduleSave()
+    }
+
+    nonisolated static func hasCases(_ segment: SolveSegment) -> Bool { !CaseCatalog.cases(for: segment.type.id).isEmpty }
+
+    /// Focus case search for the selected phase, or for the taggable phase under the playhead.
+    func requestCaseSearch() {
+        if let segment = selectedSegment, Self.hasCases(segment) { caseSearchRequest += 1; return }
+        let time = overlayTime
+        guard let segment = segments.first(where: { $0.start <= time && time < $0.end && Self.hasCases($0) })
+                ?? segments.first(where: { Self.hasCases($0) && $0.caseSelection == nil }) else { return }
+        selectSegment(segment)
+        caseSearchRequest += 1
+    }
+
+    func nextUntaggedSegment(after id: UUID) -> SolveSegment? {
+        guard let index = segments.firstIndex(where: { $0.id == id }) else { return nil }
+        return segments[(index + 1)...].first { $0.caseSelection == nil && Self.hasCases($0) }
+    }
+
+    func selectAdjacentSegment(_ offset: Int) {
+        guard !segments.isEmpty else { return }
+        let current = selectedSegmentID.flatMap { id in segments.firstIndex { $0.id == id } }
+            ?? segments.firstIndex { $0.start <= overlayTime && overlayTime < $0.end }
+            ?? (offset > 0 ? -1 : segments.count)
+        selectSegment(segments[min(max(0, current + offset), segments.count - 1)])
+    }
+
+    func deleteSelectedAnnotation() {
+        if let annotation = selectedAnnotation { deleteAnnotation(annotation) }
+    }
+
+    /// Loops the selected phase or event (or the phase under the playhead); toggles off when active.
+    func toggleLoop() {
+        guard isReady else { return }
+        if loopRange != nil { loopRange = nil; return }
+        let time = overlayTime
+        let range: ClosedRange<Double>?
+        if let segment = selectedSegment { range = segment.start...segment.end }
+        else if let event = selectedAnnotation {
+            range = max(0, event.timing.start - 0.5)...min(duration, (event.timing.end ?? event.timing.start) + 0.5)
+        } else if let segment = segments.first(where: { $0.start <= time && time < $0.end }) {
+            range = segment.start...segment.end
+        } else { range = nil }
+        guard let range, range.upperBound - range.lowerBound > 0.05 else {
+            segmentMessage = "Select a phase or event to loop."
+            return
+        }
+        loopRange = range
+        seek(to: range.lowerBound)
+        playAfterSeek = true
+        refresh()
     }
 
     var selectedAnnotation: VideoAnnotation? {
@@ -757,6 +845,7 @@ final class PlaybackModel: ObservableObject {
             var solve = solves[index]
             solve.segments = segments
             solve.pendingSegment = pendingSegment
+            solve.pendingAnnotation = pendingAnnotation
             solve.annotations = annotations
             if isReady, position.isFinite { solve.lastPosition = position }
             try analysisStore.save(solve)
@@ -857,6 +946,12 @@ final class PlaybackModel: ObservableObject {
         let total = item.duration.seconds
         position = current.isFinite ? max(0, current) : 0
         duration = total.isFinite ? max(0, total) : 0
+        if let loop = loopRange, isReady, !isSeeking, !isScrubbing,
+           reachedEnd || (player.rate != 0 && position >= loop.upperBound) {
+            reachedEnd = false
+            seek(to: loop.lowerBound)
+            playAfterSeek = true
+        }
         if isReady, duration > 0, let restore = restorePosition {
             restorePosition = nil
             seek(to: min(duration, max(0, restore)))

@@ -1,0 +1,207 @@
+[
+  {
+    "number": 1,
+    "group": "Free Pairs",
+    "setup": "F R' F' R"
+  },
+  {
+    "number": 2,
+    "group": "Free Pairs",
+    "setup": "R' F R F'"
+  },
+  {
+    "number": 3,
+    "group": "Free Pairs",
+    "setup": "F' U F"
+  },
+  {
+    "number": 4,
+    "group": "Free Pairs",
+    "setup": "R U' R'"
+  },
+  {
+    "number": 5,
+    "group": "Disconnected Pairs",
+    "setup": "R U R' U2' R U' R' U"
+  },
+  {
+    "number": 6,
+    "group": "Disconnected Pairs",
+    "setup": "F' U' F U2' F' U F U'"
+  },
+  {
+    "number": 7,
+    "group": "Disconnected Pairs",
+    "setup": "R U R' U2' R U2' R' U"
+  },
+  {
+    "number": 8,
+    "group": "Disconnected Pairs",
+    "setup": "r' U' R2 U' R2' U2' r"
+  },
+  {
+    "number": 9,
+    "group": "Disconnected Pairs",
+    "setup": "F' U F U' R U R' U"
+  },
+  {
+    "number": 10,
+    "group": "Disconnected Pairs",
+    "setup": "R U' R' U' R U' R' U"
+  },
+  {
+    "number": 11,
+    "group": "Connected Pairs",
+    "setup": "F' U F U' R U2' R' U"
+  },
+  {
+    "number": 12,
+    "group": "Connected Pairs",
+    "setup": "R U R' U2' R U R' U' R U R'"
+  },
+  {
+    "number": 13,
+    "group": "Connected Pairs",
+    "setup": "r U2' R' U R U' R' U M"
+  },
+  {
+    "number": 14,
+    "group": "Connected Pairs",
+    "setup": "R U' R' U' R U R' U"
+  },
+  {
+    "number": 15,
+    "group": "Connected Pairs",
+    "setup": "R U R' U' R U R' U2' R U' R'"
+  },
+  {
+    "number": 16,
+    "group": "Connected Pairs",
+    "setup": "F' U F U2' R U R'"
+  },
+  {
+    "number": 17,
+    "group": "Connected Pairs",
+    "setup": "R U' R' U R U2' R'"
+  },
+  {
+    "number": 18,
+    "group": "Connected Pairs",
+    "setup": "R U R' U' R U R' F R' F' R"
+  },
+  {
+    "number": 19,
+    "group": "Disconnected Pairs",
+    "setup": "R U R' U' R U2' R' U'"
+  },
+  {
+    "number": 20,
+    "group": "Disconnected Pairs",
+    "setup": "R U R' F R' F' R2' U R' U"
+  },
+  {
+    "number": 21,
+    "group": "Disconnected Pairs",
+    "setup": "R U' R' U2' R U R'"
+  },
+  {
+    "number": 22,
+    "group": "Disconnected Pairs",
+    "setup": "F' L' U2' L F"
+  },
+  {
+    "number": 23,
+    "group": "Connected Pairs",
+    "setup": "R U' R' U R U' R' U2' R U' R'"
+  },
+  {
+    "number": 24,
+    "group": "Connected Pairs",
+    "setup": "R U R' F R U R' U' F'"
+  },
+  {
+    "number": 25,
+    "group": "Corner In Slot",
+    "setup": "F' R U R' U' R' F R"
+  },
+  {
+    "number": 26,
+    "group": "Corner In Slot",
+    "setup": "F' U' F U R U R' U'"
+  },
+  {
+    "number": 27,
+    "group": "Corner In Slot",
+    "setup": "R U R' U' R U R'"
+  },
+  {
+    "number": 28,
+    "group": "Corner In Slot",
+    "setup": "R' F R F' U R U' R'"
+  },
+  {
+    "number": 29,
+    "group": "Corner In Slot",
+    "setup": "F R' F' R F R' F' R"
+  },
+  {
+    "number": 30,
+    "group": "Corner In Slot",
+    "setup": "R U' R' U R U' R'"
+  },
+  {
+    "number": 31,
+    "group": "Edge In Slot",
+    "setup": "R U R' F R' F' R U"
+  },
+  {
+    "number": 32,
+    "group": "Edge In Slot",
+    "setup": "R U' R' U R U' R' U R U' R'"
+  },
+  {
+    "number": 33,
+    "group": "Edge In Slot",
+    "setup": "R U R' U2' R U R' U"
+  },
+  {
+    "number": 34,
+    "group": "Edge In Slot",
+    "setup": "R U' R' U2' R U' R' U'"
+  },
+  {
+    "number": 35,
+    "group": "Edge In Slot",
+    "setup": "F' U F U' R U' R' U"
+  },
+  {
+    "number": 36,
+    "group": "Edge In Slot",
+    "setup": "R U' R' U2' F R' F' R U2'"
+  },
+  {
+    "number": 37,
+    "group": "Pieces In Slot",
+    "setup": "R U' R U2' F R2' F' U2' R2'"
+  },
+  {
+    "number": 38,
+    "group": "Pieces In Slot",
+    "setup": "R U' R' U R U2' R' U R U' R'"
+  },
+  {
+    "number": 39,
+    "group": "Pieces In Slot",
+    "setup": "R U' R' U' R U R' U2' R U' R'"
+  },
+  {
+    "number": 40,
+    "group": "Pieces In Slot",
+    "setup": "R U R' F U R U' R' F' R U R'"
+  },
+  {
+    "number": 41,
+    "group": "Pieces In Slot",
+    "setup": "R F U R U' R' F' U' R'"
+  }
+]

@@ -3,8 +3,6 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var playback = PlaybackModel()
-    @State private var confirmsTrim = false
-    @State private var showsInspector = true
     private let refreshTimer = Timer.publish(every: 1.0 / 30, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -12,158 +10,289 @@ struct ContentView: View {
             if playback.selectedSolveID == nil {
                 SolveLibrary(playback: playback)
             } else {
-                analyzer
+                ReviewScreen(playback: playback)
             }
         }
-        .frame(minWidth: 860, minHeight: 620)
+        .frame(minWidth: 860, minHeight: 560)
         .onReceive(refreshTimer) { _ in playback.refresh() }
         .onDisappear { playback.player.pause() }
     }
+}
 
-    private var analyzer: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Button("Library") { playback.showLibrary() }
-                Text(playback.selectedSolve?.displayName ?? playback.filename ?? "Choose a local video to begin")
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer()
-                Text(playback.saveMessage?.hasPrefix("Could not save") == true ? "Save failed" : playback.isSaving ? "Saving…" : "Saved")
-                    .font(.caption).foregroundStyle(.secondary)
-                Menu {
-                    Button("Import Video…", action: playback.chooseVideo).keyboardShortcut("o")
-                    Button("Previous Solve") { playback.openAdjacentSolve(-1) }.disabled(playback.adjacentSolve(-1) == nil)
-                    Button("Next Solve") { playback.openAdjacentSolve(1) }.disabled(playback.adjacentSolve(1) == nil)
-                    Divider()
-                    Button(showsInspector ? "Hide Inspector" : "Show Inspector") { showsInspector.toggle() }
-                    if playback.canUndoTrim { Button("Undo Trim") { playback.undoTrim() } }
-                    else { Button("Trim Video…") { confirmsTrim = true }.disabled(playback.trimRange == nil) }
-                } label: { Image(systemName: "ellipsis").frame(width: 24) }
-                Toggle("Overlay", isOn: $playback.showsAnalysisOverlay)
-                    .toggleStyle(.switch)
-                    .fixedSize()
-                    .help("Show analysis overlay (⌘⇧H)")
-            }
-            HSplitView {
-                VSplitView {
-                    VStack(spacing: 8) {
-                        AnalysisVideoView(playback: playback)
-                            .frame(minHeight: 150, maxHeight: .infinity)
-                        ControlBar(playback: playback)
-                    }
-                    .frame(minWidth: 430, minHeight: 200)
-                    ReviewTimeline(playback: playback)
-                        .frame(minHeight: 350, idealHeight: 370, maxHeight: 400)
-                }
-                if showsInspector {
-                    AnalysisInspector(playback: playback)
-                        .frame(minWidth: 280, idealWidth: 300, maxWidth: 340)
-                        .background(.background.opacity(0.6))
-                }
-            }
-            .frame(maxHeight: .infinity)
-            if let message = playback.errorMessage ?? playback.saveMessage ?? playback.annotationMessage ?? playback.segmentMessage {
-                Text(message)
-                    .foregroundStyle(message.hasPrefix("Could not") || playback.errorMessage != nil ? Color.red : Color.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let solve = playback.selectedSolve, !playback.videoExists(for: solve) {
-                Button("Relink Video…") { playback.relinkVideo(for: solve) }
-            }
-        }
-        .padding()
-        .disabled(playback.isTrimming)
-        .confirmationDialog("Trim video to the completed solve?", isPresented: $confirmsTrim) {
-            Button("Trim Video") { Task { await playback.trimCompletedSolve() } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Video before the first phase and after the final phase will be removed from the active copy. The original stays available for Undo until you quit Cubelyze, then is permanently deleted. Annotations outside the solve will also be removed.")
+// MARK: - Shared bits
+
+private extension SolveSegmentType {
+    /// Short label for dense timeline blocks: "Cross", "F2L 1", "OLL 2", "PLL".
+    var shortTitle: String {
+        switch id {
+        case "f2l.1", "f2l.2", "f2l.3", "f2l.4": return "F2L " + id.suffix(1)
+        case "oll.1": return "EO"
+        case "oll.2": return "CO"
+        case "pll.1": return "CP"
+        case "pll.2": return "EP"
+        default: return title
         }
     }
 }
+
+private extension Solve {
+    var taggableSegments: [SolveSegment] { segments.filter(PlaybackModel.hasCases) }
+    var taggedCount: Int { taggableSegments.filter { $0.caseSelection != nil }.count }
+}
+
+private func seconds(_ value: Double) -> String { String(format: "%.2f", max(0, value)) }
+
+/// Proportional phase strip, used in library rows and the solve summary.
+private struct PhaseSplitBar: View {
+    let segments: [SolveSegment]
+    var height: CGFloat = 6
+    /// Seconds represented by the full width; nil fits the bar to its own segments.
+    var scale: Double?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let total = segments.reduce(0) { $0 + max(0, $1.duration) }
+            let width = geometry.size.width * CGFloat(scale.map { $0 > 0 ? min(1, total / $0) : 1 } ?? 1)
+            HStack(spacing: 1) {
+                ForEach(segments) { segment in
+                    Rectangle().fill(segment.type.color.opacity(0.85))
+                        .frame(width: total > 0 ? max(1, (width - CGFloat(segments.count - 1))
+                                                       * CGFloat(segment.duration / total)) : 0)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 2))
+        }
+        .frame(height: height)
+    }
+}
+
+private struct StatusDot: View {
+    let color: Color
+    var body: some View { Circle().fill(color).frame(width: 6, height: 6) }
+}
+
+// MARK: - Library
 
 private struct SolveLibrary: View {
     @ObservedObject var playback: PlaybackModel
     @State private var query = ""
     @State private var filter = "All"
-    private let filters = ["All", "Unreviewed", "In progress", "Complete", "Missing video"]
+    @State private var removing: Solve?
+    @AppStorage("LibraryMode") private var mode = "Solves"
+    private let filters = ["All", "Unreviewed", "In progress", "Complete", "Missing"]
 
     private func status(_ solve: Solve) -> String {
+        if !playback.videoExists(for: solve) { return "Missing" }
         if solve.completedDuration != nil { return "Complete" }
         return solve.segments.isEmpty && solve.annotations.isEmpty && solve.pendingSegment == nil ? "Unreviewed" : "In progress"
     }
+    private func statusColor(_ status: String) -> Color {
+        switch status { case "Complete": return .green; case "In progress": return .orange; case "Missing": return .red; default: return .secondary }
+    }
     private var filtered: [Solve] {
         playback.solves.filter { solve in
-            (query.isEmpty || solve.filename.localizedStandardContains(query) || solve.scramble?.localizedStandardContains(query) == true)
-                && (filter == "All" || (filter == "Missing video" ? !playback.videoExists(for: solve) : status(solve) == filter))
+            (query.isEmpty || solve.filename.localizedStandardContains(query) || solve.scramble?.localizedStandardContains(query) == true
+                || solve.phaseTemplate.title.localizedStandardContains(query))
+                && (filter == "All" || status(solve) == filter)
         }
     }
     private var days: [Date] {
         Array(Set(filtered.map { Calendar.current.startOfDay(for: $0.recordedAt) })).sorted(by: >)
     }
+    private var longest: Double {
+        playback.solves.map { $0.segments.reduce(0) { $0 + max(0, $1.duration) } }.max() ?? 0
+    }
+    private var summary: String {
+        let times = playback.completedSolveDurations
+        var parts = ["\(playback.solves.count) solves", "\(times.count) complete"]
+        if let best = times.min() {
+            parts.append("best \(seconds(best))")
+            parts.append("mean \(seconds(times.reduce(0, +) / Double(times.count)))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Solve Library").font(.largeTitle).fontWeight(.semibold)
-                Spacer()
-                Button("Import Video…", action: playback.chooseVideo).keyboardShortcut("o")
-            }
-            HStack(spacing: 24) {
-                Text("\(playback.solves.count) solves")
-                Text("\(playback.completedSolveDurations.count) complete")
-                if let best = playback.completedSolveDurations.min() {
-                    Text("Best \(PlaybackModel.timestamp(best))")
-                    Text("Mean \(PlaybackModel.timestamp(playback.completedSolveDurations.reduce(0, +) / Double(playback.completedSolveDurations.count)))")
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("View", selection: $mode) {
+                    Text("Solves").tag("Solves")
+                    Text("Cases").tag("Cases")
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .help("Solves, or per-case statistics across all tagged phases")
+                TextField(mode == "Cases" ? "Search cases" : "Search name, scramble, method", text: $query)
+                    .textFieldStyle(.roundedBorder).frame(minWidth: 160, maxWidth: 280)
+                if mode == "Solves" {
+                    Picker("Status", selection: $filter) {
+                        ForEach(filters, id: \.self) { Text($0).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
-            }.foregroundStyle(.secondary)
-            HStack {
-                TextField("Search videos or scrambles", text: $query).textFieldStyle(.roundedBorder)
-                Picker("Status", selection: $filter) {
-                    ForEach(filters, id: \.self) { Text($0).tag($0) }
-                }.frame(width: 240)
+                Spacer(minLength: 4)
+                Text(summary).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                Button("Import…", action: playback.chooseVideo).keyboardShortcut("o")
+                    .help("Import solve videos (⌘O). You can also drop videos here.")
             }
+            .controlSize(.small)
+            .padding(.horizontal, 8).padding(.vertical, 6)
             if let message = playback.importMessage ?? playback.errorMessage ?? playback.saveMessage {
-                Text(message).foregroundStyle(.secondary)
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.bottom, 4)
             }
-            if filtered.isEmpty {
-                ContentUnavailableView(playback.solves.isEmpty ? "No solves yet" : "No matching solves",
-                                       systemImage: "video", description: Text("Import a video or change your search and filter."))
+            Divider()
+            if mode == "Cases" {
+                CaseStatsView(playback: playback, query: query)
+            } else if filtered.isEmpty {
+                Text(playback.solves.isEmpty ? "Drop solve videos here or press ⌘O" : "No matching solves")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     ForEach(days, id: \.self) { day in
-                        Section(day.formatted(.dateTime.weekday(.wide).month(.wide).day().year())) {
+                        Section {
                             ForEach(filtered.filter { Calendar.current.isDate($0.recordedAt, inSameDayAs: day) }) { solve in
-                                HStack(spacing: 14) {
-                                    Button { playback.openSolve(solve) } label: {
-                                        HStack(spacing: 14) {
-                                            SolveThumbnail(playback: playback, solve: solve)
-                                            VStack(alignment: .leading, spacing: 5) {
-                                                Text(solve.displayName).font(.headline).lineLimit(1)
-                                                Text("\(solve.recordedAt.formatted(date: .omitted, time: .shortened)) · \(solve.phaseTemplate.title)")
-                                                    .font(.caption).foregroundStyle(.secondary)
-                                            }
-                                            Spacer()
-                                            VStack(alignment: .trailing, spacing: 5) {
-                                                Text(solve.completedDuration.map(PlaybackModel.timestamp) ?? "—").monospacedDigit()
-                                                Text(playback.videoExists(for: solve) ? status(solve) : "Video missing")
-                                                    .font(.caption).foregroundStyle(.secondary)
-                                            }
-                                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                                        }.padding(.vertical, 6).contentShape(Rectangle())
-                                    }.buttonStyle(.plain)
-                                    if !playback.videoExists(for: solve) { Button("Relink…") { playback.relinkVideo(for: solve) } }
-                                }
+                                row(solve)
                             }
+                        } header: {
+                            Text(day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().year()))
+                                .font(.caption2)
                         }
                     }
                 }
+                .listStyle(.plain)
+                .environment(\.defaultMinListRowHeight, 34)
             }
-        }.padding()
+        }
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL)
             guard !files.isEmpty else { return false }
             Task { await playback.importVideos(files) }
             return true
+        }
+        .confirmationDialog("Remove \(removing?.displayName ?? "solve") from the library?",
+                            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+            Button("Remove", role: .destructive) { if let removing { playback.removeSolve(removing) }; removing = nil }
+            Button("Cancel", role: .cancel) { removing = nil }
+        } message: {
+            Text("Its phases, events, tags and cases are deleted. The video file stays where it is.")
+        }
+    }
+
+    private func row(_ solve: Solve) -> some View {
+        let state = status(solve)
+        let taggable = solve.taggableSegments.count
+        return Button { playback.openSolve(solve) } label: {
+            HStack(spacing: 10) {
+                SolveThumbnail(playback: playback, solve: solve)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(solve.displayName).lineLimit(1)
+                    Text("\(solve.recordedAt.formatted(date: .omitted, time: .shortened)) · \(solve.phaseTemplate.title)")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .frame(width: 230, alignment: .leading)
+                PhaseSplitBar(segments: solve.segments, scale: longest)
+                    .frame(maxWidth: .infinity)
+                    .help(solve.segments.map { "\($0.type.shortTitle) \(seconds($0.duration))" }.joined(separator: " · "))
+                Text(taggable == 0 ? "" : "\(solve.taggedCount)/\(taggable)")
+                    .font(.caption).monospacedDigit().foregroundStyle(solve.taggedCount == taggable && taggable > 0 ? .primary : .secondary)
+                    .frame(width: 36, alignment: .trailing)
+                    .help("Phases with a tagged case")
+                Text("\(solve.annotations.count)")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    .frame(width: 24, alignment: .trailing)
+                    .help("Events")
+                HStack(spacing: 4) { StatusDot(color: statusColor(state)); Text(state).font(.caption).foregroundStyle(.secondary) }
+                    .frame(width: 84, alignment: .leading)
+                Text(solve.completedDuration.map(seconds) ?? "—").monospacedDigit()
+                    .frame(width: 56, alignment: .trailing)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Open") { playback.openSolve(solve) }
+            Button("Show Video in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([playback.thumbnailURL(for: solve)])
+            }.disabled(!playback.videoExists(for: solve))
+            Button("Relink Video…") { playback.relinkVideo(for: solve) }
+            Divider()
+            Button("Remove from Library…", role: .destructive) { removing = solve }
+        }
+    }
+}
+
+/// Per-case statistics across every tagged phase in the library.
+private struct CaseStatsView: View {
+    @ObservedObject var playback: PlaybackModel
+    let query: String
+    @State private var sortOrder = [KeyPathComparator(\Row.mean, order: .reverse)]
+    @State private var selection: Row.ID?
+
+    struct Occurrence { let solve: Solve; let segment: SolveSegment }
+    struct Row: Identifiable {
+        let id: String
+        let cubeCase: CubeCase
+        let occurrences: [Occurrence]
+        let pauses: Int
+        var family: String { Self.familyTitle[cubeCase.family] ?? cubeCase.family }
+        var name: String { cubeCase.name }
+        var count: Int { occurrences.count }
+        var mean: Double { occurrences.reduce(0) { $0 + $1.segment.duration } / Double(max(1, count)) }
+        var best: Double { occurrences.map(\.segment.duration).min() ?? 0 }
+        var worst: Double { occurrences.map(\.segment.duration).max() ?? 0 }
+        static let familyTitle = ["f2l": "F2L", "oll": "OLL", "pll": "PLL", "oll.edges": "EO",
+                                  "oll.corners": "CO", "pll.corners": "CP", "pll.edges": "EP"]
+    }
+
+    private var rows: [Row] {
+        var grouped: [String: [Occurrence]] = [:]
+        for solve in playback.solves {
+            for segment in solve.segments {
+                guard let id = segment.caseSelection?.caseID, CaseCatalog.find(id) != nil else { continue }
+                grouped[id, default: []].append(Occurrence(solve: solve, segment: segment))
+            }
+        }
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return grouped.compactMap { id, occurrences -> Row? in
+            guard let cubeCase = CaseCatalog.find(id), cubeCase.matches(search) || (Row.familyTitle[cubeCase.family] ?? "").localizedStandardContains(search) else { return nil }
+            let pauses = occurrences.reduce(0) { total, item in
+                total + item.solve.annotations.filter {
+                    $0.category == .pause && $0.timing.start >= item.segment.start && $0.timing.start < item.segment.end
+                }.count
+            }
+            return Row(id: id, cubeCase: cubeCase, occurrences: occurrences, pauses: pauses)
+        }.sorted(using: sortOrder)
+    }
+
+    private func open(_ id: Row.ID?) {
+        guard let row = rows.first(where: { $0.id == id }),
+              let slowest = row.occurrences.max(by: { $0.segment.duration < $1.segment.duration }) else { return }
+        playback.openSolve(slowest.solve, focusing: slowest.segment.id)
+    }
+
+    var body: some View {
+        let rows = rows
+        if rows.isEmpty {
+            Text(query.isEmpty ? "No tagged cases yet. Select a phase in a solve and press C to tag its case." : "No matching cases")
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Table(rows, selection: $selection, sortOrder: $sortOrder) {
+                TableColumn("Case", value: \.name) { row in
+                    HStack(spacing: 6) {
+                        CaseThumbnail(cubeCase: row.cubeCase, slot: .frontRight).frame(width: 24, height: 24)
+                        Text(row.name)
+                    }
+                }.width(min: 140, ideal: 200)
+                TableColumn("Step", value: \.family) { Text($0.family).foregroundStyle(.secondary) }.width(48)
+                TableColumn("Count", value: \.count) { Text("\($0.count)").monospacedDigit() }.width(48)
+                TableColumn("Mean", value: \.mean) { Text(seconds($0.mean)).monospacedDigit() }.width(56)
+                TableColumn("Best", value: \.best) { Text(seconds($0.best)).monospacedDigit().foregroundStyle(.secondary) }.width(56)
+                TableColumn("Worst", value: \.worst) { Text(seconds($0.worst)).monospacedDigit().foregroundStyle(.secondary) }.width(56)
+                TableColumn("Pauses", value: \.pauses) { Text("\($0.pauses)").monospacedDigit() }.width(52)
+            }
+            .alternatingRowBackgrounds(.disabled)
+            .contextMenu(forSelectionType: Row.ID.self) { ids in
+                Button("Open Slowest") { open(ids.first) }
+            } primaryAction: { ids in open(ids.first) }
+            .help("Double-click a case to open its slowest occurrence")
         }
     }
 }
@@ -175,19 +304,104 @@ private struct SolveThumbnail: View {
     var body: some View {
         Group {
             if let image { Image(nsImage: image).resizable().scaledToFill() }
-            else { Image(systemName: "video").frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary) }
-        }.frame(width: 112, height: 64).clipped().clipShape(RoundedRectangle(cornerRadius: 6))
+            else { Image(systemName: "video").font(.caption).frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary) }
+        }.frame(width: 48, height: 27).clipped().clipShape(RoundedRectangle(cornerRadius: 3))
         .task(id: solve.videoPath) {
             let url = playback.thumbnailURL(for: solve)
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 224, height: 128)
+            generator.maximumSize = CGSize(width: 96, height: 54)
             if let result = try? await generator.image(at: CMTime(seconds: solve.segments.first?.start ?? 0, preferredTimescale: 600)) {
                 image = NSImage(cgImage: result.image, size: .zero)
             }
         }
+    }
+}
+
+// MARK: - Review
+
+private struct ReviewScreen: View {
+    @ObservedObject var playback: PlaybackModel
+    @AppStorage("ShowsInspector") private var showsInspector = true
+    @State private var confirmsTrim = false
+    @State private var zoom: CGFloat = 1
+    @State private var focusPlayhead = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            HSplitView {
+                VStack(spacing: 0) {
+                    AnalysisVideoView(playback: playback)
+                        .frame(minHeight: 150, maxHeight: .infinity)
+                    ControlStrip(playback: playback, zoom: $zoom, focusPlayhead: $focusPlayhead)
+                    ReviewTimeline(playback: playback, zoom: $zoom, focusPlayhead: $focusPlayhead)
+                    if let message = playback.errorMessage ?? playback.saveMessage ?? playback.annotationMessage ?? playback.segmentMessage {
+                        Text(message).font(.caption)
+                            .foregroundStyle(message.hasPrefix("Could not") || playback.errorMessage != nil ? Color.red : Color.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8).padding(.bottom, 4)
+                    }
+                }
+                .frame(minWidth: 540)
+                if showsInspector {
+                    AnalysisInspector(playback: playback)
+                        .frame(minWidth: 260, idealWidth: 330, maxWidth: 460)
+                }
+            }
+        }
+        .disabled(playback.isTrimming)
+        .onChange(of: playback.selectedSolveID) { _, _ in zoom = 1 }
+        .confirmationDialog("Trim video to the completed solve?", isPresented: $confirmsTrim) {
+            Button("Trim Video") { Task { await playback.trimCompletedSolve() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Video before the first phase and after the final phase will be removed from the active copy. The original stays available for Undo until you quit Cubelyze, then is permanently deleted. Annotations outside the solve will also be removed.")
+        }
+    }
+
+    private var saveState: (Color, String) {
+        if playback.saveMessage?.hasPrefix("Could not save") == true { return (.red, "Save failed") }
+        return playback.isSaving ? (.orange, "Saving…") : (.green.opacity(0.7), "Saved")
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            Button { playback.showLibrary() } label: { Image(systemName: "chevron.left") }
+                .keyboardShortcut("l", modifiers: .command).help("Library (⌘L)")
+            Button { playback.openAdjacentSolve(-1) } label: { Image(systemName: "chevron.up") }
+                .keyboardShortcut("[", modifiers: .command).disabled(playback.adjacentSolve(-1) == nil)
+                .help("Newer solve (⌘[)")
+            Button { playback.openAdjacentSolve(1) } label: { Image(systemName: "chevron.down") }
+                .keyboardShortcut("]", modifiers: .command).disabled(playback.adjacentSolve(1) == nil)
+                .help("Older solve (⌘])")
+            Text(playback.selectedSolve?.displayName ?? playback.filename ?? "")
+                .fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+            Text(playback.phaseTemplate.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if let solve = playback.selectedSolve, !playback.videoExists(for: solve) {
+                Button("Relink Video…") { playback.relinkVideo(for: solve) }.foregroundStyle(.red)
+            }
+            Spacer(minLength: 4)
+            StatusDot(color: saveState.0).help(saveState.1)
+            Toggle(isOn: $playback.showsAnalysisOverlay) { Image(systemName: "text.below.photo") }
+                .toggleStyle(.button).help("Video overlay (⌘⇧H)")
+            Toggle(isOn: $showsInspector) { Image(systemName: "sidebar.right") }
+                .toggleStyle(.button).keyboardShortcut("i", modifiers: [.command, .option])
+                .help("Inspector (⌥⌘I)")
+            Menu {
+                Button("Import Video…", action: playback.chooseVideo).keyboardShortcut("o")
+                Divider()
+                if playback.canUndoTrim { Button("Undo Trim") { playback.undoTrim() } }
+                else { Button("Trim Video to Solve…") { confirmsTrim = true }.disabled(playback.trimRange == nil) }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuIndicator(.hidden).fixedSize()
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(.horizontal, 8).frame(height: 28)
     }
 }
 
@@ -196,6 +410,7 @@ private struct AnalysisVideoView: View {
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
     @State private var dragOrigin: CGSize?
+    @State private var hovering = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -214,383 +429,655 @@ private struct AnalysisVideoView: View {
                         pan = CGSize(width: min(limitX, max(-limitX, origin.width + value.translation.width)),
                                      height: min(limitY, max(-limitY, origin.height + value.translation.height)))
                     }.onEnded { _ in dragOrigin = nil })
+                    .gesture(MagnifyGesture().onChanged { value in
+                        zoom = min(4, max(1, value.magnification))
+                    }.onEnded { _ in if zoom == 1 { pan = .zero } })
                 if playback.showsAnalysisOverlay && playback.isReady {
                     AnalysisOverlay(playback: playback)
-                        .frame(maxWidth: min(240, videoWidth * 0.4), alignment: .leading)
-                        .padding(12)
+                        .padding(8)
                         .frame(width: videoWidth, height: videoHeight, alignment: .topLeading)
                         .allowsHitTesting(false)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height).clipped()
             .overlay(alignment: .bottomTrailing) {
-                HStack {
-                    Button("Fit") { zoom = 1; pan = .zero }
-                    Button("−") { zoom = max(1, zoom - 0.5); pan = .zero }
-                    Text("\(zoom, specifier: "%.1f")×").monospacedDigit()
-                    Button("+") { zoom = min(4, zoom + 0.5) }
-                }.padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).padding(10)
+                if hovering || zoom > 1 {
+                    HStack(spacing: 6) {
+                        Button { zoom = max(1, zoom - 0.5); if zoom == 1 { pan = .zero } } label: { Image(systemName: "minus") }
+                        Button("\(zoom, specifier: "%.1f")×") { zoom = 1; pan = .zero }.monospacedDigit().help("Reset zoom")
+                        Button { zoom = min(4, zoom + 0.5) } label: { Image(systemName: "plus") }
+                    }
+                    .buttonStyle(.borderless).controlSize(.small)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(.regularMaterial, in: Capsule()).padding(6)
+                }
             }
         }
+        .background(.black)
+        .onHover { hovering = $0 }
         .onChange(of: playback.selectedSolveID) { _, _ in zoom = 1; pan = .zero }
     }
 }
 
+/// One-line chip over the footage: current phase, its case, and running events.
 private struct AnalysisOverlay: View {
     @ObservedObject var playback: PlaybackModel
 
-    private var hasContent: Bool {
-        playback.overlaySegmentType != nil || !playback.overlayIntervals.isEmpty ||
-        (playback.pendingAnnotation.map { $0.start <= playback.overlayTime } ?? false) ||
-        !playback.overlayPointEvents.isEmpty
-    }
-
     var body: some View {
-        Group {
-            if hasContent {
-                VStack(alignment: .leading, spacing: 5) {
-                    if let phase = playback.overlaySegmentType {
-                        Text(phase.overlayTitle).font(.title3.weight(.semibold))
-                        if let segment = playback.segments.first(where: { $0.start <= playback.overlayTime && playback.overlayTime < $0.end }) {
-                            Text("\(playback.overlayTime - segment.start, specifier: "%.2f") / \(segment.duration, specifier: "%.2f")s")
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                        } else if let pending = playback.pendingSegment {
-                            Text("\(playback.overlayTime - pending.start, specifier: "%.2f")s elapsed")
-                                .font(.caption).monospacedDigit()
-                        }
+        let time = playback.overlayTime
+        let segment = playback.segments.first { $0.start <= time && time < $0.end }
+        let caseName = segment?.caseSelection.flatMap { CaseCatalog.find($0.caseID) }
+            .map { $0.family == "f2l" ? "case \($0.shortName)" : $0.name }
+        let pending = playback.pendingAnnotation.flatMap { $0.start <= time ? $0 : nil }
+        if playback.overlaySegmentType != nil || !playback.overlayIntervals.isEmpty || pending != nil || !playback.overlayPointEvents.isEmpty {
+            HStack(spacing: 6) {
+                if let phase = playback.overlaySegmentType {
+                    Text(phase.overlayTitle).fontWeight(.semibold)
+                    if let segment {
+                        Text("\(seconds(time - segment.start))/\(seconds(segment.duration))").foregroundStyle(.secondary)
+                    } else if let pendingSegment = playback.pendingSegment {
+                        Text(seconds(time - pendingSegment.start)).foregroundStyle(.secondary)
                     }
-                    ForEach(playback.overlayIntervals) { annotation in
-                        eventLine(annotation.category,
-                                  elapsed: playback.overlayTime - annotation.timing.start)
-                    }
-                    if let pending = playback.pendingAnnotation,
-                       pending.start <= playback.overlayTime {
-                        eventLine(pending.category,
-                                  elapsed: playback.overlayTime - pending.start)
-                    }
-                    ForEach(playback.overlayPointEvents) { annotation in
-                        eventLine(annotation.category, elapsed: nil)
-                    }
+                    if let caseName { Text(caseName).foregroundStyle(.secondary) }
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9)
-                        .strokeBorder(.white.opacity(0.15), lineWidth: 1)
+                ForEach(playback.overlayIntervals) { event in
+                    eventLine(event.category, elapsed: time - event.timing.start)
                 }
-                .shadow(radius: 5)
+                if let pending { eventLine(pending.category, elapsed: time - pending.start) }
+                ForEach(playback.overlayPointEvents) { event in eventLine(event.category, elapsed: nil) }
             }
+            .font(.caption).monospacedDigit().lineLimit(1)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(.regularMaterial, in: Capsule())
+            .accessibilityElement(children: .combine)
         }
-        .accessibilityElement(children: .combine)
     }
 
     private func eventLine(_ category: AnnotationCategory, elapsed: Double?) -> some View {
-        HStack(spacing: 6) {
-            Circle().fill(category.color).frame(width: 6, height: 6)
+        HStack(spacing: 3) {
+            StatusDot(color: category.color)
             Text(category.title)
-            if let elapsed {
-                Text("· \(elapsed, specifier: "%.2f")s")
-                    .monospacedDigit()
-            }
+            if let elapsed { Text(seconds(elapsed)) }
         }
-        .font(.caption)
     }
 }
 
+// MARK: - Control strip
+
+private struct ControlStrip: View {
+    @ObservedObject var playback: PlaybackModel
+    @Binding var zoom: CGFloat
+    @Binding var focusPlayhead: Bool
+
+    private var displayedPosition: Double { playback.scrubPosition ?? playback.position }
+
+    private func zoomToRange(_ start: Double?, _ end: Double?) {
+        guard let start, let end, end > start, playback.duration > 0 else { return }
+        zoom = min(32, max(1, CGFloat(playback.duration / (end - start)) * 0.9))
+        playback.seek(to: start)
+        focusPlayhead.toggle()
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: playback.togglePlayback) {
+                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").frame(width: 14)
+            }.help("Play / pause · Space")
+            Button("−1s") { playback.seek(by: -1) }.help("Back one second · ⇧←")
+            Button { playback.stepFrame(by: -1) } label: { Image(systemName: "backward.frame") }.help("Previous frame · ←")
+            Button { playback.stepFrame(by: 1) } label: { Image(systemName: "forward.frame") }.help("Next frame · →")
+            Button("+1s") { playback.seek(by: 1) }.help("Forward one second · ⇧→")
+            Picker("Speed", selection: Binding(get: { playback.speed }, set: playback.setSpeed)) {
+                ForEach([Float(0.1), 0.25, 0.5, 1, 2], id: \.self) { value in
+                    Text(value < 1 ? "\(value, specifier: value == 0.25 ? "%.2f" : "%.1f")×" : "\(Int(value))×").tag(value)
+                }
+            }.labelsHidden().fixedSize().help("Playback speed")
+            Toggle(isOn: Binding(get: { playback.loopRange != nil }, set: { _ in playback.toggleLoop() })) {
+                Image(systemName: "repeat")
+            }.toggleStyle(.button).help("Loop selected phase or event · L")
+            Text("\(PlaybackModel.timestamp(displayedPosition)) / \(PlaybackModel.timestamp(playback.duration))")
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+            Divider().frame(height: 16)
+            markButton
+            if playback.pendingSegment != nil {
+                Button { playback.cancelPendingSegment() } label: { Image(systemName: "xmark") }
+                    .help("Cancel the running phase")
+            }
+            Divider().frame(height: 16)
+            ViewThatFits(in: .horizontal) {
+                eventButtons(compact: false)
+                eventButtons(compact: true)
+            }
+            Spacer(minLength: 0)
+            Button { zoom = max(1, zoom / 2) } label: { Image(systemName: "minus.magnifyingglass") }.help("Zoom timeline out")
+            Button { zoom = min(32, zoom * 2); focusPlayhead.toggle() } label: { Image(systemName: "plus.magnifyingglass") }.help("Zoom timeline in")
+            Menu("Fit") {
+                Button("Video") { zoom = 1 }
+                Button("Solve") { zoomToRange(playback.segments.first?.start, playback.segments.last?.end) }
+                    .disabled(playback.segments.isEmpty)
+                Button("Selection") {
+                    if let segment = playback.selectedSegment { zoomToRange(segment.start, segment.end) }
+                    else if let event = playback.selectedAnnotation { zoomToRange(event.timing.start - 1, (event.timing.end ?? event.timing.start) + 1) }
+                }.disabled(playback.selectedSegment == nil && playback.selectedAnnotation == nil)
+            } primaryAction: {
+                if playback.segments.isEmpty || zoom > 1 { zoom = 1 }
+                else { zoomToRange(playback.segments.first?.start, playback.segments.last?.end) }
+            }
+            .fixedSize().help("Fit solve / video")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!playback.isReady)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+    }
+
+    @ViewBuilder private var markButton: some View {
+        if playback.sequenceComplete {
+            Label("Complete", systemImage: "checkmark.circle.fill").labelStyle(.titleAndIcon)
+                .font(.caption).foregroundStyle(.green).fixedSize()
+        } else {
+            Button(playback.segmentActionTitle) { playback.markNextSegmentBoundary() }
+                .buttonStyle(.borderedProminent).lineLimit(1).fixedSize()
+                .help("Mark phase boundary · M or ⇧N")
+        }
+    }
+
+    private func eventButtons(compact: Bool) -> some View {
+        HStack(spacing: 4) {
+            ForEach(AnnotationCategory.allCases, id: \.self) { category in
+                let ending = category == .pause && playback.pendingAnnotation != nil
+                Button { playback.addAnnotation(category) } label: {
+                    HStack(spacing: 3) {
+                        StatusDot(color: category.color)
+                        if !compact { Text(ending ? "End Pause" : category.title) }
+                        Text("\(category.rawValue)").foregroundStyle(.tertiary)
+                    }
+                }
+                .help("\(ending ? "End" : "Add") \(category.title) · \(category.rawValue)")
+            }
+            if playback.pendingAnnotation != nil {
+                Button { playback.cancelPendingAnnotation() } label: { Image(systemName: "xmark") }
+                    .help("Cancel the open pause · Esc")
+            }
+        }
+        .fixedSize()
+    }
+}
+
+// MARK: - Timeline
+
+private struct ReviewTimeline: View {
+    @ObservedObject var playback: PlaybackModel
+    @Binding var zoom: CGFloat
+    @Binding var focusPlayhead: Bool
+
+    private let rulerHeight: CGFloat = 16
+    private let phaseHeight: CGFloat = 34
+    private let eventHeight: CGFloat = 22
+    private var displayedPosition: Double { playback.scrubPosition ?? playback.position }
+
+    private func x(_ time: Double, width: CGFloat) -> CGFloat {
+        guard playback.duration > 0 else { return 0 }
+        return width * min(1, max(0, time / playback.duration))
+    }
+
+    private func tickStep(width: CGFloat) -> Double {
+        guard playback.duration > 0 else { return 1 }
+        let perSecond = Double(width) / playback.duration
+        return [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].first { $0 * perSecond >= 64 } ?? 1200
+    }
+
+    private func tickLabel(_ time: Double, step: Double) -> String {
+        let minutes = Int(time) / 60
+        let rest = time - Double(minutes * 60)
+        return step < 1 ? String(format: "%d:%04.1f", minutes, rest) : String(format: "%d:%02d", minutes, Int(rest.rounded()))
+    }
+
+    private func pointClusters(width: CGFloat) -> [[VideoAnnotation]] {
+        let grouped = Dictionary(grouping: playback.annotations.filter { $0.timing.end == nil }) {
+            Int(x($0.timing.start, width: width) / 14)
+        }
+        return grouped.keys.sorted().compactMap { grouped[$0] }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(1, (geometry.size.width - 16) * zoom)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: zoom > 1) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ruler(width: width)
+                        phaseLane(width: width)
+                        eventLane(width: width)
+                    }
+                    .overlay(alignment: .topLeading) {
+                        Rectangle().fill(Color.primary)
+                            .frame(width: 1.5, height: rulerHeight + phaseHeight + eventHeight + 4)
+                            .offset(x: min(width - 1.5, max(0, x(displayedPosition, width: width) - 0.75)))
+                            .allowsHitTesting(false)
+                    }
+                    .overlay(alignment: .topLeading) {
+                        // Invisible anchors let zoom and playback keep the playhead in view.
+                        Color.clear.frame(width: 1, height: 1).id("playhead")
+                            .offset(x: x(displayedPosition, width: width))
+                    }
+                    .frame(width: width)
+                    .padding(.horizontal, 8)
+                }
+                .onChange(of: focusPlayhead) { _, _ in proxy.scrollTo("playhead", anchor: .center) }
+                .onChange(of: Int(displayedPosition * 4)) { _, _ in
+                    // Follow playback page-by-page when zoomed in.
+                    if zoom > 1, playback.isPlaying { proxy.scrollTo("playhead", anchor: UnitPoint(x: 0.3, y: 0)) }
+                }
+            }
+        }
+        .frame(height: rulerHeight + phaseHeight + eventHeight + 4 + 10)
+        .padding(.bottom, 2)
+        .disabled(!playback.isReady || playback.duration <= 0)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Video timeline")
+        .accessibilityValue("\(PlaybackModel.timestamp(displayedPosition)) of \(PlaybackModel.timestamp(playback.duration))")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: playback.seek(by: 1)
+            case .decrement: playback.seek(by: -1)
+            @unknown default: break
+            }
+        }
+    }
+
+    private func ruler(width: CGFloat) -> some View {
+        let step = tickStep(width: width)
+        let count = playback.duration > 0 ? Int(playback.duration / step) : 0
+        return ZStack(alignment: .topLeading) {
+            Rectangle().fill(Color.secondary.opacity(0.08))
+            Rectangle().fill(Color.accentColor.opacity(0.25))
+                .frame(width: x(displayedPosition, width: width))
+            ForEach(0...max(0, count), id: \.self) { index in
+                let time = Double(index) * step
+                HStack(spacing: 2) {
+                    Rectangle().fill(Color.secondary.opacity(0.5)).frame(width: 1, height: rulerHeight)
+                    Text(tickLabel(time, step: step)).font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
+                }
+                .offset(x: x(time, width: width))
+            }
+        }
+        .frame(width: width, height: rulerHeight, alignment: .leading)
+        .clipped()
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { playback.scrub(to: min(1, max(0, $0.location.x / width)) * playback.duration) }
+            .onEnded { playback.endScrubbing(at: min(1, max(0, $0.location.x / width)) * playback.duration) })
+        .help("Click or drag to scrub")
+    }
+
+    private func phaseLane(width: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 3).fill(.secondary.opacity(0.08))
+                .contentShape(Rectangle())
+                .onTapGesture { playback.clearSelection() }
+            ForEach(playback.segments) { segment in
+                let blockWidth = max(2, x(segment.end, width: width) - x(segment.start, width: width))
+                let selected = playback.selectedSegmentID == segment.id
+                let caseName = segment.caseSelection.flatMap { CaseCatalog.find($0.caseID)?.shortName }
+                Button { playback.selectSegment(segment) } label: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if blockWidth >= 30 {
+                            HStack(spacing: 4) {
+                                Text(segment.type.shortTitle).fontWeight(.medium)
+                                if blockWidth >= 78 { Text(seconds(segment.duration)).foregroundStyle(.secondary) }
+                            }
+                        }
+                        if blockWidth >= 30, PlaybackModel.hasCases(segment) {
+                            Text(caseName ?? "?").foregroundStyle(caseName == nil ? .tertiary : .secondary)
+                        }
+                    }
+                    .font(.caption2).monospacedDigit().lineLimit(1)
+                    .padding(.horizontal, 4)
+                    .frame(width: blockWidth, height: phaseHeight, alignment: .leading)
+                    .background(segment.type.color.opacity(selected ? 0.5 : 0.22))
+                    .overlay {
+                        if selected { RoundedRectangle(cornerRadius: 2).stroke(segment.type.color, lineWidth: 1.5) }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("\(segment.type.title): \(PlaybackModel.timestamp(segment.start))–\(PlaybackModel.timestamp(segment.end))\(caseName.map { " · \($0)" } ?? "")")
+                .accessibilityLabel("\(segment.type.title), \(PlaybackModel.timestamp(segment.duration))\(caseName.map { ", case \($0)" } ?? "")")
+                .offset(x: x(segment.start, width: width))
+            }
+            ForEach(playback.segments.dropFirst()) { segment in
+                TimelineSegmentBoundary(playback: playback, right: segment, timelineWidth: width, height: phaseHeight)
+                    .offset(x: x(segment.start, width: width) - 6)
+            }
+            if let pending = playback.pendingSegment, displayedPosition > pending.start {
+                Text(pending.type.shortTitle)
+                    .font(.caption2)
+                    .padding(.horizontal, 4)
+                    .frame(width: max(2, x(displayedPosition, width: width) - x(pending.start, width: width)),
+                           height: phaseHeight, alignment: .leading)
+                    .background(pending.type.color.opacity(0.12))
+                    .overlay(alignment: .leading) { Rectangle().fill(pending.type.color).frame(width: 1) }
+                    .offset(x: x(pending.start, width: width))
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: width, height: phaseHeight)
+    }
+
+    private func eventLane(width: CGFloat) -> some View {
+        ZStack(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 3).fill(.secondary.opacity(0.08))
+            ForEach(playback.annotations) { annotation in
+                if let end = annotation.timing.end {
+                    TimelineIntervalBar(playback: playback, annotation: annotation,
+                                        spanWidth: max(3, x(end, width: width) - x(annotation.timing.start, width: width)),
+                                        timelineWidth: width, height: eventHeight)
+                    .help("\(annotation.category.title): \(PlaybackModel.timestamp(annotation.timing.start))–\(PlaybackModel.timestamp(end))")
+                    .offset(x: x(annotation.timing.start, width: width) - 9)
+                }
+            }
+            if let pending = playback.pendingAnnotation, displayedPosition > pending.start {
+                Rectangle().fill(pending.category.color.opacity(0.3))
+                    .frame(width: max(2, x(displayedPosition, width: width) - x(pending.start, width: width)), height: eventHeight - 4)
+                    .offset(x: x(pending.start, width: width))
+                    .allowsHitTesting(false)
+            }
+            ForEach(pointClusters(width: width), id: \.first!.id) { cluster in
+                let event = cluster[0]
+                let selected = cluster.contains { $0.id == playback.selectedAnnotationID }
+                Group {
+                    if cluster.count == 1 {
+                        Button { playback.selectAnnotation(event) } label: { marker(event.category, selected: selected) }
+                    } else {
+                        Menu {
+                            ForEach(cluster) { annotation in
+                                Button("\(annotation.category.title) · \(PlaybackModel.timestamp(annotation.timing.start))") {
+                                    playback.selectAnnotation(annotation)
+                                }
+                            }
+                        } label: { Text("\(cluster.count)").font(.caption2.bold()) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    }
+                }
+                .frame(width: 14, height: eventHeight)
+                .buttonStyle(.plain)
+                .help(cluster.map { "\($0.category.title) · \(PlaybackModel.timestamp($0.timing.start))" }.joined(separator: "\n"))
+                .offset(x: min(width - 14, max(0, x(event.timing.start, width: width) - 7)))
+            }
+        }
+        .frame(width: width, height: eventHeight)
+    }
+
+    private func marker(_ category: AnnotationCategory, selected: Bool) -> some View {
+        let symbol: String
+        switch category {
+        case .rotation: symbol = "arrow.triangle.2.circlepath"
+        case .regrip: symbol = "hand.raised.fill"
+        default: symbol = "diamond.fill"
+        }
+        return Image(systemName: symbol)
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(category.color)
+            .frame(width: 14, height: 16)
+            .background(selected ? Color.primary.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+// MARK: - Inspector (driven entirely by selection)
+
 private struct AnalysisInspector: View {
     @ObservedObject var playback: PlaybackModel
-    @State private var detailsExpanded = false
-    @State private var tab = "Overview"
     @State private var requestedTemplate: SolveMethodTemplate?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("Inspector").font(.headline)
-                    Spacer()
-                    if playback.selectedAnnotation != nil || playback.selectedSegment != nil {
-                        Button("Done") { playback.clearSelection() }
-                            .buttonStyle(.borderless)
-                    }
-                }
-                Picker("Inspector view", selection: $tab) {
-                    ForEach(["Overview", "Details", "Tags"], id: \.self) { Text($0).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden()
-                if tab == "Overview" {
-                    StatisticsDetails(playback: playback)
-                } else if tab == "Details" {
-                    if let annotation = playback.selectedAnnotation {
-                        EventDetails(playback: playback, annotation: annotation)
-                    } else if let segment = playback.selectedSegment {
-                        SegmentDetails(playback: playback, segment: segment).id(segment.id)
-                    } else {
-                        ForEach(playback.segments) { segment in
-                            Button { playback.selectSegment(segment) } label: {
-                                InspectorValue(label: segment.type.title, value: PlaybackModel.timestamp(segment.duration))
-                            }.buttonStyle(.plain)
-                        }
-                        Text("Select a phase or event to edit its timing and notes.").font(.caption).foregroundStyle(.secondary)
-                    }
-                } else if let annotation = playback.selectedAnnotation {
-                    AnnotationTagPicker(playback: playback, embedded: true, annotation: annotation)
+            VStack(alignment: .leading, spacing: 8) {
+                if let annotation = playback.selectedAnnotation {
+                    EventInspector(playback: playback, annotation: annotation).id(annotation.id)
+                } else if let segment = playback.selectedSegment {
+                    PhaseInspector(playback: playback, segment: segment).id(segment.id)
                 } else {
-                    Text("Select an event to review its issue tags.").foregroundStyle(.secondary)
-                    ForEach(playback.annotations) { event in
-                        Button("\(event.category.title) · \(PlaybackModel.timestamp(event.timing.start))") {
-                            playback.selectAnnotation(event)
-                            tab = "Tags"
-                        }.buttonStyle(.plain)
-                    }
-                }
-                DisclosureGroup("Solve Details", isExpanded: $detailsExpanded) {
-                    Picker("Method", selection: Binding(
-                        get: { playback.phaseTemplate.id },
-                        set: { id in
-                            guard let template = SolveMethodTemplate.presets.first(where: { $0.id == id }),
-                                  template != playback.phaseTemplate else { return }
-                            if playback.segments.isEmpty && playback.pendingSegment == nil {
-                                playback.updateMethodTemplate(template)
-                            } else {
-                                requestedTemplate = template
-                            }
-                        }
-                    )) {
-                        ForEach(SolveMethodTemplate.presets) { template in
-                            Text(template.title).tag(template.id)
-                        }
-                        if !SolveMethodTemplate.presets.contains(where: { $0.id == playback.phaseTemplate.id }) {
-                            Text(playback.phaseTemplate.title).tag(playback.phaseTemplate.id)
-                        }
-                    }
-                    Text(playback.phaseTemplate.phases.map(\.title).joined(separator: " → "))
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("Scramble").font(.caption).foregroundStyle(.secondary)
-                    TextField("Optional scramble", text: Binding(
-                        get: { playback.selectedSolve?.scramble ?? "" },
-                        set: playback.updateScramble
-                    ), axis: .vertical)
-                    .lineLimit(2...4)
-                    .textFieldStyle(.roundedBorder)
-                    Divider()
+                    SolveSummary(playback: playback, requestedTemplate: $requestedTemplate)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
+            .padding(8)
         }
-        .onChange(of: playback.selectedSegmentID) { _, id in if id != nil { tab = "Details" } }
-        .onChange(of: playback.selectedAnnotationID) { _, id in if id != nil && tab != "Tags" { tab = "Details" } }
         .confirmationDialog("Change solve method?", isPresented: Binding(
             get: { requestedTemplate != nil },
             set: { if !$0 { requestedTemplate = nil } }
         )) {
-            Button("Change Method and Clear Segments", role: .destructive) {
+            Button("Change Method and Clear Phases", role: .destructive) {
                 if let requestedTemplate { playback.updateMethodTemplate(requestedTemplate) }
                 requestedTemplate = nil
             }
             Button("Cancel", role: .cancel) { requestedTemplate = nil }
         } message: {
-            Text("Changing the method clears existing phase timings and case labels. Annotations and the scramble are kept.")
+            Text("Changing the method clears existing phase timings and cases. Events and the scramble are kept.")
         }
     }
 }
 
-private struct EventDetails: View {
-    @ObservedObject var playback: PlaybackModel
-    let annotation: VideoAnnotation
-    @State private var edgeError: String?
-    @State private var showsTagPicker = false
+/// Header row shared by phase and event inspectors.
+private struct InspectorHeader<Trailing: View>: View {
+    let color: Color
+    let title: String
+    let detail: String
+    let onClose: () -> Void
+    @ViewBuilder let trailing: Trailing
 
-    private var note: Binding<String> {
-        Binding(get: { playback.annotations.first(where: { $0.id == annotation.id })?.note ?? "" },
-                set: { playback.updateAnnotationNote(id: annotation.id, note: $0) })
+    var body: some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 1).fill(color).frame(width: 3, height: 14)
+            Text(title).fontWeight(.semibold).lineLimit(1)
+            Text(detail).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 2)
+            trailing
+            Button(action: onClose) { Image(systemName: "xmark") }.help("Deselect · Esc")
+        }
+        .buttonStyle(.borderless)
+    }
+}
+
+private struct SolveSummary: View {
+    @ObservedObject var playback: PlaybackModel
+    @Binding var requestedTemplate: SolveMethodTemplate?
+
+    private var cases: (tagged: Int, total: Int) {
+        let taggable = playback.segments.filter(PlaybackModel.hasCases)
+        return (taggable.filter { $0.caseSelection != nil }.count, taggable.count)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(annotation.category.title, systemImage: annotation.timing.end == nil ? "bookmark.fill" : "pause.fill")
-                .font(.title3).fontWeight(.semibold).foregroundStyle(annotation.category.color)
-            if let end = annotation.timing.end {
-                InspectorValue(label: "Start", value: PlaybackModel.timestamp(annotation.timing.start))
-                InspectorValue(label: "End", value: PlaybackModel.timestamp(end))
-                InspectorValue(label: "Duration", value: PlaybackModel.timestamp(end - annotation.timing.start))
-                HStack {
-                    Button("Start ← playhead") { placeEdge(start: true) }
-                    Button("End ← playhead") { placeEdge(start: false) }
-                }
-                .disabled(!playback.isReady)
-                .controlSize(.small)
-                if let edgeError { Text(edgeError).font(.caption).foregroundStyle(.red) }
-            } else {
-                InspectorValue(label: "Time", value: PlaybackModel.timestamp(annotation.timing.start))
-            }
-            HStack {
-                Text("Issue tags").font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) { content }
+    }
+
+    @ViewBuilder private var content: some View {
+        if playback.segments.isEmpty && playback.pendingSegment == nil {
+            Text("Play to the moment inspection ends, then press M to start \(playback.phaseTemplate.phases.first?.title ?? "the first phase"). Press M at each phase change. 1 Pause (press again to end) · 2 Rotation · 3 Regrip · 4 Other · C tag case · L loop.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                Text(seconds(playback.analyzedDuration))
+                    .font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
                 Spacer()
-                Button("Add Tags…") { showsTagPicker = true }
-                    .popover(isPresented: $showsTagPicker) {
-                        AnnotationTagPicker(playback: playback, annotation: annotation)
-                    }
-            }
-            ForEach(annotation.tagIDs, id: \.self) { tagID in
-                HStack(alignment: .top) {
-                    Text(IssueTag.displayName(for: tagID)).font(.caption)
-                    Spacer()
-                    Button { playback.toggleAnnotationTag(id: annotation.id, tagID: tagID) } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Remove \(IssueTag.displayName(for: tagID))")
+                if cases.total > 0 {
+                    Text("\(cases.tagged)/\(cases.total) cases").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
-            Text("Note").font(.caption).foregroundStyle(.secondary)
-            TextField("Optional note", text: note, axis: .vertical)
-                .lineLimit(3...6).textFieldStyle(.roundedBorder)
-            Button("Delete Event", role: .destructive) { playback.deleteAnnotation(annotation) }
+            PhaseSplitBar(segments: playback.segments, height: 5)
+            VStack(spacing: 0) {
+                ForEach(playback.segments) { segment in phaseRow(segment) }
+                if let pending = playback.pendingSegment {
+                    HStack(spacing: 6) {
+                        RoundedRectangle(cornerRadius: 1).fill(pending.type.color.opacity(0.5)).frame(width: 3, height: 12)
+                        Text(pending.type.title).italic()
+                        Spacer()
+                        Text("running").foregroundStyle(.secondary)
+                    }
+                    .font(.callout).padding(.vertical, 3)
+                }
+            }
         }
-    }
-
-    private func placeEdge(start: Bool) {
-        edgeError = playback.placeAnnotationEdgeAtPlayhead(id: annotation.id, startEdge: start)
-            ? nil : "Step to a frame inside the valid range first."
-    }
-}
-
-private struct AnnotationTagPicker: View {
-    @ObservedObject var playback: PlaybackModel
-    var embedded = false
-    let annotation: VideoAnnotation
-    @State private var query = ""
-    @State private var focusedID: String?
-    @FocusState private var searchFocused: Bool
-
-    private var tags: [IssueTag] {
-        IssueTag.matching(query, event: annotation.category, phase: playback.phaseForAnnotation(annotation))
-    }
-    private var categories: [String] {
-        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return ["Search results"] }
-        return tags.reduce(into: []) { result, tag in
-            if !result.contains(tag.category) { result.append(tag.category) }
+        if !playback.annotations.isEmpty || playback.pendingAnnotation != nil {
+            eventSummary
         }
-    }
-    private var selectedIDs: [String] {
-        playback.annotations.first { $0.id == annotation.id }?.tagIDs ?? []
+        Divider()
+        Picker("Method", selection: Binding(
+            get: { playback.phaseTemplate.id },
+            set: { id in
+                guard let template = SolveMethodTemplate.presets.first(where: { $0.id == id }),
+                      template != playback.phaseTemplate else { return }
+                if playback.segments.isEmpty && playback.pendingSegment == nil {
+                    playback.updateMethodTemplate(template)
+                } else {
+                    requestedTemplate = template
+                }
+            }
+        )) {
+            ForEach(SolveMethodTemplate.presets) { template in Text(template.title).tag(template.id) }
+            if !SolveMethodTemplate.presets.contains(where: { $0.id == playback.phaseTemplate.id }) {
+                Text(playback.phaseTemplate.title).tag(playback.phaseTemplate.id)
+            }
+        }
+        .labelsHidden()
+        .help(playback.phaseTemplate.phases.map(\.title).joined(separator: " → "))
+        TextField("Scramble", text: Binding(
+            get: { playback.selectedSolve?.scramble ?? "" },
+            set: playback.updateScramble
+        ), axis: .vertical)
+        .lineLimit(1...3)
+        .textFieldStyle(.roundedBorder)
+        .font(.system(.callout, design: .monospaced))
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Issue tags · \(selectedIDs.count) selected").font(.headline)
-            TextField("Search tags", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .focused($searchFocused)
-                .onSubmit { toggleFocusedTag() }
-            Text("Common tags for this event and phase appear first in each group.")
-                .font(.caption).foregroundStyle(.secondary)
-            if tags.isEmpty {
-                Text("No matching tags.").foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(selection: $focusedID) {
-                    ForEach(categories, id: \.self) { category in
-                        Section(category) {
-                            ForEach(tags.filter { category == "Search results" || $0.category == category }) { tag in
-                                HStack {
-                                    Image(systemName: selectedIDs.contains(tag.id) ? "checkmark.square.fill" : "square")
-                                        .foregroundStyle(selectedIDs.contains(tag.id) ? Color.accentColor : Color.secondary)
-                                    Text(tag.name)
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                                .tag(tag.id)
-                                .onTapGesture {
-                                    focusedID = tag.id
-                                    playback.toggleAnnotationTag(id: annotation.id, tagID: tag.id)
-                                }
-                                .help(tag.description.isEmpty ? tag.name : tag.description)
-                                .accessibilityLabel("\(tag.name), \(selectedIDs.contains(tag.id) ? "selected" : "not selected")")
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityAction {
-                                    playback.toggleAnnotationTag(id: annotation.id, tagID: tag.id)
-                                }
-                            }
+    private func phaseRow(_ segment: SolveSegment) -> some View {
+        let total = playback.analyzedDuration
+        let caseName = segment.caseSelection.flatMap { CaseCatalog.find($0.caseID)?.shortName }
+        return Button { playback.selectSegment(segment) } label: {
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 1).fill(segment.type.color).frame(width: 3, height: 12)
+                Text(segment.type.title).lineLimit(1)
+                if PlaybackModel.hasCases(segment) {
+                    Text(caseName ?? "no case")
+                        .font(.caption).foregroundStyle(caseName == nil ? .tertiary : .secondary).lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                if total > 0 {
+                    Text("\(Int((segment.duration / total * 100).rounded()))%")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+                Text(seconds(segment.duration)).monospacedDigit().frame(minWidth: 40, alignment: .trailing)
+            }
+            .font(.callout)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var eventSummary: some View {
+        HStack(spacing: 10) {
+            ForEach(AnnotationCategory.allCases, id: \.self) { category in
+                let events = playback.annotations.filter { $0.category == category }
+                if !events.isEmpty {
+                    Button {
+                        // Cycle through events of this category on repeated clicks.
+                        let current = events.firstIndex { $0.id == playback.selectedAnnotationID } ?? -1
+                        playback.selectAnnotation(events[(current + 1) % events.count])
+                    } label: {
+                        HStack(spacing: 3) {
+                            StatusDot(color: category.color)
+                            Text("\(events.count) \(category.title.lowercased())\(events.count == 1 || category == .other ? "" : "s")")
+                            if category == .pause { Text(seconds(playback.totalPauseTime)).foregroundStyle(.secondary) }
                         }
                     }
+                    .buttonStyle(.plain)
+                    .help("Select \(category.title.lowercased()) events in turn")
                 }
-                .onKeyPress(.return) { toggleFocusedTag(); return .handled }
-                .onKeyPress(.space) { toggleFocusedTag(); return .handled }
-            }
-            HStack {
-                Text("Return toggles a search result; use arrows in the list to browse.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button(selectedIDs.contains(focusedID ?? "") ? "Remove" : "Add") { toggleFocusedTag() }
-                    .disabled(tags.isEmpty)
             }
         }
-        .padding()
-        .frame(minWidth: embedded ? 240 : 400, maxWidth: embedded ? .infinity : 400, minHeight: 440, maxHeight: 440)
-        .onAppear { searchFocused = true; focusedID = tags.first?.id }
-        .onChange(of: query) { _, _ in focusedID = tags.first?.id }
-    }
-
-    private func toggleFocusedTag() {
-        guard let tagID = focusedID ?? tags.first?.id,
-              tags.contains(where: { $0.id == tagID }) else { return }
-        playback.toggleAnnotationTag(id: annotation.id, tagID: tagID)
+        .font(.caption).monospacedDigit()
     }
 }
 
-private struct SegmentDetails: View {
+private struct PhaseInspector: View {
     @ObservedObject var playback: PlaybackModel
     let segment: SolveSegment
     @State private var startText = ""
     @State private var endText = ""
-    @State private var caseText = ""
+    @State private var noteText = ""
     @State private var error: String?
     @State private var confirmsDelete = false
+
+    private var current: SolveSegment { playback.segments.first { $0.id == segment.id } ?? segment }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(segment.type.title, systemImage: "square.split.2x1").font(.title3).fontWeight(.semibold)
-            InspectorValue(label: "Duration", value: PlaybackModel.timestamp(segment.duration))
-            HStack { Text("Start (s)"); TextField("Start", text: $startText).textFieldStyle(.roundedBorder) }
-            HStack {
-                Button("Start ← playhead") { placeEdge(true) }
-                Button("− frame") { step(true, -1) }
-                Button("+ frame") { step(true, 1) }
-            }.controlSize(.small)
-            HStack { Text("End (s)"); TextField("End", text: $endText).textFieldStyle(.roundedBorder) }
-            HStack {
-                Button("End ← playhead") { placeEdge(false) }
-                Button("− frame") { step(false, -1) }
-                Button("+ frame") { step(false, 1) }
-            }.controlSize(.small)
-            TextField("Case label (optional)", text: $caseText).textFieldStyle(.roundedBorder)
-            Button("Apply Changes") {
-                guard let start = Double(startText), let end = Double(endText),
-                      playback.updateSegment(segment, start: start, end: end, caseLabel: caseText) else {
-                    error = "Keep boundaries inside the video and neighboring phases."; return
-                }
-                error = nil
+        VStack(alignment: .leading, spacing: 8) { content }
+            .onAppear(perform: resetFields)
+            .onChange(of: current.start) { _, _ in resetFields() }
+            .onChange(of: current.end) { _, _ in resetFields() }
+            .onDisappear { if noteText != current.caseLabel { apply() } }
+            .confirmationDialog("Delete this phase and all later phases?", isPresented: $confirmsDelete) {
+                Button("Delete Phases", role: .destructive) { playback.deleteSegment(segment) }
             }
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
-            Button("Delete This and Later Phases…", role: .destructive) { confirmsDelete = true }
-            Text("Boundary edits can be undone with ⌘Z.").font(.caption).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var content: some View {
+        InspectorHeader(color: segment.type.color, title: segment.type.title,
+                        detail: seconds(current.duration) + "s", onClose: playback.clearSelection) {
+            Button { playback.selectAdjacentSegment(-1) } label: { Image(systemName: "chevron.left") }.help("Previous phase · [")
+            Button { playback.selectAdjacentSegment(1) } label: { Image(systemName: "chevron.right") }.help("Next phase · ]")
+            Button { confirmsDelete = true } label: { Image(systemName: "trash") }.help("Delete this and later phases")
         }
-        .onAppear { resetFields() }
-        .onChange(of: segment.start) { _, _ in resetFields() }
-        .onChange(of: segment.end) { _, _ in resetFields() }
-        .confirmationDialog("Delete this phase and all later phases?", isPresented: $confirmsDelete) {
-            Button("Delete Phases", role: .destructive) { playback.deleteSegment(segment) }
+        Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 4) {
+            edgeRow("Start", text: $startText, start: true)
+            edgeRow("End", text: $endText, start: false)
+        }
+        .controlSize(.small)
+        if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        TextField("Note", text: $noteText, axis: .vertical)
+            .lineLimit(1...3).textFieldStyle(.roundedBorder)
+            .onSubmit(apply)
+        if PlaybackModel.hasCases(segment) {
+            Divider()
+            CasePicker(phaseID: segment.type.id, selection: current.caseSelection,
+                       focusRequest: playback.caseSearchRequest) { value in
+                let wasUntagged = current.caseSelection == nil
+                playback.setSegmentCase(id: segment.id, selection: value)
+                // A fresh tag advances to the next untagged phase so a whole solve is fast to tag.
+                if wasUntagged, value != nil, let next = playback.nextUntaggedSegment(after: segment.id) {
+                    playback.selectSegment(next)
+                }
+            }
         }
     }
+
+    private func edgeRow(_ label: String, text: Binding<String>, start: Bool) -> some View {
+        GridRow {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            TextField(label, text: text).textFieldStyle(.roundedBorder).monospacedDigit()
+                .frame(minWidth: 64).onSubmit(apply)
+            Button { place(start) } label: { Image(systemName: "arrow.left.to.line") }
+                .help("\(label) ← playhead")
+            Button { step(start, -1) } label: { Image(systemName: "minus") }.help("\(label) − 1 frame")
+            Button { step(start, 1) } label: { Image(systemName: "plus") }.help("\(label) + 1 frame")
+        }
+    }
+
     private func resetFields() {
-        startText = String(format: "%.3f", segment.start)
-        endText = String(format: "%.3f", segment.end)
-        caseText = segment.caseLabel
+        startText = String(format: "%.3f", current.start)
+        endText = String(format: "%.3f", current.end)
+        noteText = current.caseLabel
     }
-    private func placeEdge(_ start: Bool) {
+    private func apply() {
+        guard let start = Double(startText), let end = Double(endText),
+              playback.updateSegment(current, start: start, end: end, caseLabel: noteText) else {
+            error = "Keep boundaries inside the video and neighboring phases."; return
+        }
+        error = nil
+    }
+    private func place(_ start: Bool) {
         error = playback.placeSegmentEdgeAtPlayhead(id: segment.id, startEdge: start) ? nil : "Place the playhead inside a valid boundary range."
     }
     private func step(_ start: Bool, _ direction: Double) {
@@ -601,323 +1088,131 @@ private struct SegmentDetails: View {
     }
 }
 
-private struct StatisticsDetails: View {
+private struct EventInspector: View {
     @ObservedObject var playback: PlaybackModel
+    let annotation: VideoAnnotation
+    @State private var edgeError: String?
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
+
+    private var current: VideoAnnotation { playback.annotations.first { $0.id == annotation.id } ?? annotation }
+    private var note: Binding<String> {
+        Binding(get: { current.note }, set: { playback.updateAnnotationNote(id: annotation.id, note: $0) })
+    }
+    private var detail: String {
+        let start = PlaybackModel.timestamp(current.timing.start)
+        guard let end = current.timing.end else { return start }
+        return "\(start) · \(seconds(end - current.timing.start))s"
+    }
+    private var suggestions: [IssueTag] {
+        IssueTag.matching(query, event: annotation.category, phase: playback.phaseForAnnotation(annotation))
+            .filter { !current.tagIDs.contains($0.id) }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Total solve").font(.caption).foregroundStyle(.secondary)
-            Text(PlaybackModel.timestamp(playback.analyzedDuration))
-                .font(.system(size: 36, weight: .semibold, design: .rounded)).monospacedDigit()
-            ForEach(Array(Set(playback.segments.map { $0.type.groupTitle })).sorted(), id: \.self) { group in
-                let phases = playback.segments.filter { $0.type.groupTitle == group }
-                HStack {
-                    Circle().fill(phases.first?.type.color ?? .blue).frame(width: 7, height: 7)
-                    InspectorValue(label: group, value: PlaybackModel.timestamp(phases.reduce(0) { $0 + $1.duration }))
+        VStack(alignment: .leading, spacing: 8) { content }
+    }
+
+    @ViewBuilder private var content: some View {
+        InspectorHeader(color: annotation.category.color, title: annotation.category.title,
+                        detail: detail, onClose: playback.clearSelection) {
+            Button { playback.deleteAnnotation(annotation) } label: { Image(systemName: "trash") }.help("Delete event · ⌫")
+        }
+        if current.timing.end != nil {
+            HStack(spacing: 4) {
+                Button("Start ← playhead") { placeEdge(start: true) }
+                Button("End ← playhead") { placeEdge(start: false) }
+            }
+            .controlSize(.small).disabled(!playback.isReady)
+            if let edgeError { Text(edgeError).font(.caption).foregroundStyle(.red) }
+        }
+        TextField("Note", text: note, axis: .vertical)
+            .lineLimit(1...4).textFieldStyle(.roundedBorder)
+        if !current.tagIDs.isEmpty {
+            FlowTags(ids: current.tagIDs) { playback.toggleAnnotationTag(id: annotation.id, tagID: $0) }
+        }
+        TextField("Add issue tag", text: $query)
+            .textFieldStyle(.roundedBorder).focused($searchFocused)
+            .onSubmit {
+                if let first = suggestions.first { playback.toggleAnnotationTag(id: annotation.id, tagID: first.id); query = "" }
+            }
+            .onExitCommand { searchFocused = false }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(suggestions.prefix(query.isEmpty ? 8 : 30).enumerated()), id: \.element.id) { index, tag in
+                Button { playback.toggleAnnotationTag(id: annotation.id, tagID: tag.id) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus").font(.caption2).foregroundStyle(.secondary)
+                        Text(tag.name).lineLimit(1)
+                        Spacer(minLength: 0)
+                        if index == 0 && searchFocused && !query.isEmpty { Text("⏎").foregroundStyle(.tertiary) }
+                    }
+                    .font(.callout).padding(.vertical, 3).contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("\(tag.category)\(tag.description.isEmpty ? "" : " — \(tag.description)")")
             }
-            InspectorValue(label: "Pause time", value: PlaybackModel.timestamp(playback.totalPauseTime))
-            InspectorValue(label: "Pauses", value: "\(playback.pauseAnnotations.count)")
-            if let pause = playback.longestPause {
-                Button { playback.selectAnnotation(pause) } label: {
-                    InspectorValue(label: "Longest pause", value: PlaybackModel.timestamp(pause.timing.duration ?? 0))
-                }.buttonStyle(.plain)
+        }
+    }
+
+    private func placeEdge(start: Bool) {
+        edgeError = playback.placeAnnotationEdgeAtPlayhead(id: annotation.id, startEdge: start)
+            ? nil : "Step to a frame inside the valid range first."
+    }
+}
+
+/// Selected tags as removable chips that wrap to the inspector width.
+private struct FlowTags: View {
+    let ids: [String]
+    let remove: (String) -> Void
+
+    var body: some View {
+        FlowLayout(spacing: 4) {
+            ForEach(ids, id: \.self) { id in
+                Button { remove(id) } label: {
+                    HStack(spacing: 3) {
+                        Text(IssueTag.displayName(for: id)).lineLimit(1)
+                        Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove \(IssueTag.displayName(for: id))")
             }
-            InspectorValue(label: "Rotations", value: "\(playback.eventCount(.rotation))")
-            InspectorValue(label: "Regrips", value: "\(playback.eventCount(.regrip))")
-            InspectorValue(label: "Other", value: "\(playback.eventCount(.other))")
         }
     }
 }
 
-private struct InspectorValue: View {
-    let label: String
-    let value: String
-    var body: some View {
-        HStack { Text(label).foregroundStyle(.secondary); Spacer(); Text(value).monospacedDigit() }
-    }
-}
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 4
 
-private struct ControlBar: View {
-    @ObservedObject var playback: PlaybackModel
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    Button(playback.isPlaying ? "Pause" : "Play", action: playback.togglePlayback).help("Play / pause · Space")
-                    Button("−1s") { playback.seek(by: -1) }.help("Back one second · ⇧←")
-                    Button("◀︎") { playback.stepFrame(by: -1) }.help("Previous frame · ←")
-                    Button("▶︎") { playback.stepFrame(by: 1) }.help("Next frame · →")
-                    Button("+1s") { playback.seek(by: 1) }.help("Forward one second · ⇧→")
-                    Picker("Speed", selection: Binding(get: { playback.speed }, set: playback.setSpeed)) {
-                        Text("0.25×").tag(Float(0.25))
-                        Text("0.5×").tag(Float(0.5))
-                        Text("1×").tag(Float(1))
-                        Text("2×").tag(Float(2))
-                    }.labelsHidden().fixedSize()
-                }
-            }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, maxX: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
+            x += size.width + spacing
+            maxX = max(maxX, x - spacing)
+            rowHeight = max(rowHeight, size.height)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .disabled(!playback.isReady)
-    }
-}
-
-private struct ReviewTimeline: View {
-    @ObservedObject var playback: PlaybackModel
-    @State private var zoom: CGFloat = 1
-    @State private var focusPlayhead = false
-
-    private var displayedPosition: Double { playback.scrubPosition ?? playback.position }
-
-    private func pointClusters(width: CGFloat) -> [[VideoAnnotation]] {
-        let grouped = Dictionary(grouping: playback.annotations.filter { $0.timing.end == nil }) {
-            Int(x($0.timing.start, width: width) / 20) * 10 + $0.category.rawValue
-        }
-        return grouped.keys.sorted().compactMap { grouped[$0] }
+        return CGSize(width: min(maxX, width), height: y + rowHeight)
     }
 
-    private func zoomToRange(_ start: Double?, _ end: Double?) {
-        guard let start, let end, end > start else { return }
-        zoom = min(32, max(1, CGFloat(playback.duration / (end - start))))
-        playback.seek(to: start)
-        focusPlayhead.toggle()
-    }
-
-    private var markingControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: true) {
-            HStack(spacing: 12) {
-                if playback.sequenceComplete {
-                    Label("Solve complete", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                    Button("Review Events") {
-                        if let event = playback.annotations.first { playback.selectAnnotation(event) }
-                        else { playback.clearSelection() }
-                    }
-                    Button("Next Solve") { playback.openAdjacentSolve(1) }
-                        .disabled(playback.adjacentSolve(1) == nil)
-                } else {
-                    Button(playback.segmentActionTitle) { playback.markNextSegmentBoundary() }
-                        .buttonStyle(.borderedProminent).help("Mark phase boundary · ⇧N")
-                }
-                Divider().frame(height: 22)
-                ForEach([AnnotationCategory.pause, .rotation, .regrip], id: \.self) { category in
-                    Button(category == .pause && playback.pendingAnnotation != nil ? "End Pause" : category.title) {
-                        playback.addAnnotation(category)
-                    }.help("\(category.title) · \(category.rawValue)")
-                }
-                Menu("More") {
-                    Button("Other Event") { playback.addAnnotation(.other) }
-                    Divider()
-                    ForEach(playback.annotations) { event in
-                        Button("\(event.category.title) · \(PlaybackModel.timestamp(event.timing.start))") { playback.selectAnnotation(event) }
-                    }
-                }
-            }.controlSize(.small).disabled(!playback.isReady)
-            }
-            HStack {
-                if let pending = playback.pendingSegment {
-                    Text("\(pending.type.title) active from \(PlaybackModel.timestamp(pending.start))")
-                    Button("Cancel Phase") { playback.cancelPendingSegment() }
-                }
-                if let pending = playback.pendingAnnotation {
-                    Text("Pause open from \(PlaybackModel.timestamp(pending.start))")
-                    Button("Cancel Pause") { playback.cancelPendingAnnotation() }
-                }
-            }.font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func x(_ time: Double, width: CGFloat) -> CGFloat {
-        guard playback.duration > 0 else { return 0 }
-        return width * min(1, max(0, time / playback.duration))
-    }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text("Timeline").font(.headline)
-                Spacer()
-                Button("Fit Video") { zoom = 1 }
-                Button("Fit Solve") { zoomToRange(playback.segments.first?.start, playback.segments.last?.end) }
-                    .disabled(playback.segments.isEmpty)
-                Button("Fit Selection") {
-                    if let segment = playback.selectedSegment { zoomToRange(segment.start, segment.end) }
-                    else if let event = playback.selectedAnnotation { zoomToRange(event.timing.start, event.timing.end ?? event.timing.start + 2) }
-                }.disabled(playback.selectedSegment == nil && playback.selectedAnnotation == nil)
-                Button("−") { zoom = max(1, zoom / 2) }
-                Button("+") { zoom = min(32, zoom * 2); focusPlayhead.toggle() }
-            }.controlSize(.small)
-            markingControls
-            GeometryReader { geometry in
-                let width = max(1, geometry.size.width * zoom)
-                ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ZStack(alignment: .leading) {
-                        ForEach(0..<9) { tick in
-                            Text(PlaybackModel.timestamp(playback.duration * Double(tick) / 8))
-                                .font(.caption2).monospacedDigit()
-                                .frame(width: 84, alignment: tick == 0 ? .leading : tick == 8 ? .trailing : .center)
-                                .offset(x: width * CGFloat(tick) / 8 - (tick == 0 ? 0 : tick == 8 ? 84 : 42))
-                        }
-                    }.frame(width: width, height: 20, alignment: .leading)
-                    Text("Phases")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(.secondary.opacity(0.1))
-                        ForEach(playback.segments) { segment in
-                            let blockWidth = max(2, x(segment.end, width: width) - x(segment.start, width: width))
-                            Button {
-                                playback.selectSegment(segment)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    if blockWidth >= 48 { Text(segment.type.title).fontWeight(.medium) }
-                                    if blockWidth >= 105 {
-                                        Text(PlaybackModel.timestamp(segment.duration))
-                                            .monospacedDigit()
-                                    }
-                                }
-                                .font(.caption)
-                                .lineLimit(1)
-                                .padding(.horizontal, 5)
-                                .frame(width: blockWidth, height: 42, alignment: .leading)
-                                .background(segment.type.color.opacity(playback.selectedSegmentID == segment.id ? 0.42 : 0.22))
-                                .overlay(alignment: .leading) { Rectangle().fill(segment.type.color).frame(width: 1) }
-                            }
-                            .buttonStyle(.plain)
-                            .help("\(segment.type.title): \(PlaybackModel.timestamp(segment.start))–\(PlaybackModel.timestamp(segment.end))")
-                            .accessibilityLabel("\(segment.type.title), \(PlaybackModel.timestamp(segment.duration)); seek to start")
-                            .offset(x: x(segment.start, width: width))
-                        }
-                        ForEach(playback.segments.dropFirst()) { segment in
-                            TimelineSegmentBoundary(playback: playback, right: segment,
-                                                    timelineWidth: width)
-                                .offset(x: x(segment.start, width: width) - 9)
-                        }
-                        if let pending = playback.pendingSegment, displayedPosition > pending.start {
-                            Text(pending.type.title)
-                                .font(.caption)
-                                .padding(.horizontal, 5)
-                                .frame(width: max(2, x(displayedPosition, width: width) - x(pending.start, width: width)), height: 42, alignment: .leading)
-                                .background(Color.blue.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                                .offset(x: x(pending.start, width: width))
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .frame(width: width, height: 42)
-
-                    Text("Events")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(.secondary.opacity(0.1))
-                        ForEach(playback.annotations) { annotation in
-                            if let end = annotation.timing.end {
-                                let spanWidth = max(3, x(end, width: width) - x(annotation.timing.start, width: width))
-                                TimelineIntervalBar(playback: playback, annotation: annotation,
-                                                    spanWidth: spanWidth, timelineWidth: width)
-                                .help("\(annotation.category.title): \(PlaybackModel.timestamp(annotation.timing.start))–\(PlaybackModel.timestamp(end))")
-                                .offset(x: x(annotation.timing.start, width: width) - 9)
-                            }
-                        }
-                    }
-                    .frame(width: width, height: 38)
-
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(.secondary.opacity(0.1))
-                        ForEach(pointClusters(width: width), id: \.first!.id) { cluster in
-                            let event = cluster[0]
-                            Group {
-                                if cluster.count == 1 {
-                                    Button { playback.selectAnnotation(event) } label: {
-                                        Image(systemName: "bookmark.fill")
-                                    }
-                                } else {
-                                    Menu("\(cluster.count)") {
-                                        ForEach(cluster) { annotation in
-                                            Button("\(annotation.category.title) · \(PlaybackModel.timestamp(annotation.timing.start))") {
-                                                playback.selectAnnotation(annotation)
-                                            }
-                                        }
-                                    }.menuStyle(.borderlessButton)
-                                }
-                            }
-                            .font(.caption).frame(width: 20, height: 18)
-                            .buttonStyle(.plain).foregroundStyle(event.category.color)
-                            .help("\(cluster.count) \(event.category.title) event(s)")
-                            .offset(x: min(width - 20, max(0, x(event.timing.start, width: width) - 10)),
-                                    y: CGFloat(event.category.rawValue - 3) * 18)
-                        }
-                    }
-                    .frame(width: width, height: 58)
-
-                    Text("Playhead")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(.secondary.opacity(0.25))
-                            .frame(height: 8)
-                        Capsule()
-                            .fill(Color.accentColor)
-                            .frame(width: x(displayedPosition, width: width), height: 8)
-                    }
-                    .frame(width: width, height: 38)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                playback.scrub(to: min(1, max(0, value.location.x / width)) * playback.duration)
-                            }
-                            .onEnded { value in
-                                playback.endScrubbing(at: min(1, max(0, value.location.x / width)) * playback.duration)
-                            }
-                    )
-                }
-                .overlay(alignment: .topLeading) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.primary)
-                        .frame(width: 2, height: 218)
-                        .id("playhead")
-                        .offset(x: min(width - 3, max(0, x(displayedPosition, width: width) - 1.5)), y: 45)
-                        .allowsHitTesting(false)
-                }
-                .frame(width: width)
-                }
-                .onChange(of: focusPlayhead) { _, _ in proxy.scrollTo("playhead", anchor: .center) }
-                }
-            }
-            .frame(height: 270)
-            .disabled(!playback.isReady || playback.duration <= 0)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Video timeline")
-            .accessibilityValue("\(PlaybackModel.timestamp(displayedPosition)) of \(PlaybackModel.timestamp(playback.duration))")
-            .accessibilityAdjustableAction { direction in
-                switch direction {
-                case .increment: playback.seek(by: 1)
-                case .decrement: playback.seek(by: -1)
-                @unknown default: break
-                }
-            }
-            HStack {
-                Text(PlaybackModel.timestamp(displayedPosition))
-                    .accessibilityLabel("Current time")
-                Spacer()
-                Text(PlaybackModel.timestamp(playback.duration))
-                    .accessibilityLabel("Total duration")
-            }
-            .font(.caption)
-            .monospacedDigit()
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX { x = bounds.minX; y += rowHeight + spacing; rowHeight = 0 }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
         }
     }
 }
+
+// MARK: - Player and keyboard
 
 private struct PlayerView: NSViewRepresentable {
     let playback: PlaybackModel
@@ -951,33 +1246,46 @@ private struct PlayerView: NSViewRepresentable {
         init(playback: PlaybackModel) { self.playback = playback }
 
         func installKeyboardControls(for view: AVPlayerView) {
-            // Handle review keys even when a button or speed picker has focus, but never in the file picker.
+            // Handle review keys even when a button or speed picker has focus, but never in text fields or panels.
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak view] event in
                 guard let self, let window = view?.window, window.isKeyWindow,
                       event.window === window, window.attachedSheet == nil,
                       NSApp.modalWindow == nil,
                       !(window.firstResponder is NSTextView) else { return event }
                 let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
-                if modifiers == .shift, event.keyCode == 45 {
-                    if !event.isARepeat { self.playback.markNextSegmentBoundary() }
+                let model = self.playback
+                if (modifiers == .shift && event.keyCode == 45) || (modifiers.isEmpty && event.keyCode == 46) {
+                    if !event.isARepeat { model.markNextSegmentBoundary() }   // ⇧N or M
                     return nil
                 }
                 if modifiers.isEmpty,
                    let characters = event.charactersIgnoringModifiers,
                    let number = Int(characters),
                    let category = AnnotationCategory(rawValue: number) {
-                    if !event.isARepeat { self.playback.addAnnotation(category) }
+                    if !event.isARepeat { model.addAnnotation(category) }
                     return nil
                 }
                 switch (event.keyCode, modifiers) {
                 case (4, [.command, .shift]):
-                    if !event.isARepeat { self.playback.showsAnalysisOverlay.toggle() }
+                    if !event.isARepeat { model.showsAnalysisOverlay.toggle() }
                 case (49, []):
-                    if !event.isARepeat { self.playback.togglePlayback() }
-                case (123, []): self.playback.stepFrame(by: -1)
-                case (124, []): self.playback.stepFrame(by: 1)
-                case (123, .shift): self.playback.seek(by: -1)
-                case (124, .shift): self.playback.seek(by: 1)
+                    if !event.isARepeat { model.togglePlayback() }
+                case (123, []): model.stepFrame(by: -1)
+                case (124, []): model.stepFrame(by: 1)
+                case (123, .shift): model.seek(by: -1)
+                case (124, .shift): model.seek(by: 1)
+                case (8, []): if !event.isARepeat { model.requestCaseSearch() }     // C
+                case (37, []): if !event.isARepeat { model.toggleLoop() }           // L
+                case (33, []): model.selectAdjacentSegment(-1)                      // [
+                case (30, []): model.selectAdjacentSegment(1)                       // ]
+                case (51, []), (117, []):                                           // ⌫ / ⌦
+                    guard model.selectedAnnotation != nil else { return event }
+                    model.deleteSelectedAnnotation()
+                case (53, []):                                                      // Esc
+                    if model.selectedAnnotationID != nil || model.selectedSegmentID != nil { model.clearSelection() }
+                    else if model.loopRange != nil { model.toggleLoop() }
+                    else if model.pendingAnnotation != nil { model.cancelPendingAnnotation() }
+                    else { return event }
                 default: return event
                 }
                 return nil

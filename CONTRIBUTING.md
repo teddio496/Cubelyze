@@ -24,6 +24,10 @@ Cubelyze scheme on My Mac.
 - Run `sh scripts/test-phase-templates.sh` for phase progression and persistence
   compatibility changes, and `sh scripts/test-issue-tags.sh` for annotation tags.
   Manually exercise affected video-review workflows.
+- For case catalog or visual case-tagging changes, run
+  `sh scripts/test-case-catalog.sh` and follow the physical-cube and UI review
+  checklist in [the catalog guide](docs/case-catalog.md). Regenerate last-layer
+  names with `python3 scripts/generate-ll-names.py`.
 - Update the README when controls, requirements, storage, or limitations change.
 - Do not commit videos, personal analysis data, build products, or signing keys.
 

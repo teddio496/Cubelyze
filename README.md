@@ -35,129 +35,112 @@ checks phase progression and persistence compatibility. Run
 ## Run
 
 Open `Cubelyze.xcodeproj` in Xcode, select the Cubelyze scheme and My Mac,
-then press Run. Click **Import Video…** (⌘O), choose one or more `.mov` or `.mp4`
-files, or drop video files onto the library. A single import opens its analyzer;
-multiple imports remain in the library, grouped by recording day. Cubelyze uses
+then press Run. Click **Import…** (⌘O), choose one or more `.mov` or `.mp4`
+files, or drop video files onto the library. A single import opens it for review;
+multiple imports stay in the library, grouped by recording day. Cubelyze uses
 video creation metadata when available, then the file creation date, then the
-import date. Importing the same file path again opens its existing solve instead
-of creating another. Choose a video with a macOS-supported codec. Opening a solve restores its saved playhead and starts paused; click **Play** or
-press Space to toggle playback.
+import date. Importing the same file path again opens its existing solve. Choose
+a video with a macOS-supported codec. A solve opens paused at its saved playhead.
 
-- **Left/Right Arrow:** pause and step one video frame backward/forward.
-- **Shift+Left/Right Arrow:** seek approximately one second backward/forward,
-  keeping the current playing or paused state.
-- **Speed:** choose 0.25×, 0.5×, 1×, or 2×. The selection also applies after pausing.
-- **Timeline:** click to seek or drag to scrub. Playback pauses during scrubbing
-  and resumes at the selected speed on release if it was playing beforehand.
+## Library
 
-The same controls are available below the video. Seeking stops at the beginning
-or end of the video; pressing Play after playback ends starts it again.
+One toolbar row holds search (name, scramble, or method), status filters
+(All / Unreviewed / In progress / Complete / Missing), library totals (count,
+completed, best, mean) and **Import…**. Each row shows a thumbnail, recording
+time and method, a phase-split bar drawn to a shared time scale so solves can be
+compared at a glance, tagged-case progress (e.g. `4/6`), event count, status
+and final time. Right-click a row to open it, show its video in Finder, relink
+a moved video, or **Remove from Library…** (deletes only the analysis; the video
+file is kept).
 
-The **Overlay** switch (or ⌘⇧H) shows the current phase and active Pause directly
-on the video. Point events appear only while the playhead is near their timestamp.
-The switch remembers its setting between launches and does not change the analysis.
+Switch the toolbar from **Solves** to **Cases** for a sortable table of every
+tagged case across the library: count, mean, best and worst phase time, and
+pauses that started inside those phases. It opens sorted slowest first.
+Double-click a case to open its slowest occurrence with that phase selected.
 
-## Review workspace
+## Review
 
-The video, timeline, and inspector use resizable split panes. Hide the inspector
-from the header’s ellipsis menu. Transport controls sit beneath the video;
-phase and event marking controls sit above the timeline. The phase action names
-its next step, and completion exposes Review Events and Next Solve.
+The header holds back-to-library (⌘L), newer/older solve (⌘[ / ⌘]), the solve
+name and method, a save-status dot, the video overlay toggle (⌘⇧H), the
+inspector toggle (⌥⌘I) and a menu with import and trimming. One strip under the
+video holds transport, speed (0.1×–2×), loop, time, the phase action, event
+buttons and timeline zoom. The timeline has three lanes and no labels: a ruler
+(click or drag to scrub), phases (with each phase's case), and events. When
+zoomed in, the timeline follows playback. Hover the video for its zoom control,
+or pinch; drag a zoomed picture to pan.
 
-All tracks stay visible in a bounded timeline pane. Drag the divider to adjust
-video space. Use **Fit Video**, **Fit Solve**, **Fit Selection**, and the
-**− / +** timeline controls to manage space and zoom. The shared time ruler aligns
-with all lanes; nearby point events are grouped by type and can be selected from
-a count menu or **More**. The video has **Fit / − / +** controls; drag the
-zoomed picture to pan around the cube.
-
-Selected-event or phase details appear first in the inspector. **Solve Details**
-contains the method and scramble. Phase boundaries and case labels are edited
-inline; use playhead placement or frame adjustments to refine an edge. **⌘Z**
-undoes annotation deletion, tag/note changes, and boundary edits. Deleting a phase
-asks before removing it and all later phases.
-
-The library includes thumbnails, per-solve timing and review status, search, and
-status filters. Toolbar arrows navigate between solves without returning to the
-library. The toolbar reports Saving / Saved; failures remain visible.
-
-## Annotations
-
-Press a number key or click its **Events** button without pausing playback.
-Press **Pause** once at its start and again at its end:
-
-| Key | Category |
+| Key | Action |
 | --- | --- |
-| 1 | Pause |
-| 2 | Rotation |
-| 3 | Regrip |
-| 4 | Other |
+| Space | Play / pause |
+| ← / → | Step one frame |
+| ⇧← / ⇧→ | Seek one second |
+| M or ⇧N | Mark the next phase boundary |
+| 1 / 2 / 3 / 4 | Pause (press again to end) / Rotation / Regrip / Other |
+| C | Tag the case of the selected phase (or the phase at the playhead) |
+| [ / ] | Select previous / next phase |
+| L | Loop the selected phase or event (or the phase at the playhead) |
+| ⌫ | Delete the selected event |
+| Esc | Deselect, then stop looping, then cancel an open pause |
+| ⌘Z | Undo event, tag, note, boundary and case edits |
 
-Pause events appear as spans on a separate timeline lane; the other events appear
-as point markers. All appear in the chronological annotation list.
-Click a marker, span, or list entry to seek to its start; click its trash button to delete it.
+The inspector follows the selection; it has no tabs:
 
-Select an event and choose **Add Tags…** in the inspector to attach one or more
-structured issue tags. The searchable picker groups 30 built-in tags by Pause /
-lookahead, Recognition / planning, F2L efficiency, Rotation / orientation, and
-Execution. Tags relevant to the event and its phase appear first in each group.
-Click a tag to toggle it, or search and press Return; use arrow keys in the list
-and Return or Space to toggle the selected result. Remove a tag with its × button
-in the inspector. Free-text notes remain available alongside tags. Tags autosave
-with each solve and are preserved when trimming. Unavailable catalog entries
-remain saved and can still be removed.
+- **Nothing selected:** the solve time, a phase-split bar, every phase in method
+  order with its case, share of the solve and duration, and event totals (click a
+  total to step through those events). An unreviewed solve shows the keyboard
+  workflow instead. The method picker and scramble sit underneath.
+- **Phase selected:** start/end fields with playhead placement and ±1 frame,
+  a note, and the case picker. Previous/next and delete are in its header.
+- **Event selected:** playhead placement for pause edges, a note, applied tags as
+  removable chips, and tag suggestions ranked for the event type and phase.
+  Type to search; Return adds the first match.
 
-Hover or select a duration span to reveal its edge handles. Drag an edge to resize
-the interval, or drag the span to move it without changing its duration. The
-drag readout shows the updated times; edits are clamped to the video.
-Select an event from its timeline marker/span or the annotation list to edit an
-optional note or delete it. Each solve autosaves as human-readable JSON in
-`~/Library/Application Support/Cubelyze/Solves` and appears in the library when
-the app reopens. The JSON stores a security-scoped bookmark for persistent video
-access. Imported videos are not modified unless you explicitly trim them after
-segmentation. Existing files in the older
-`Projects` directory are retained but are not automatically added to the library.
+Each solve autosaves as human-readable JSON in
+`~/Library/Application Support/Cubelyze/Solves`, including a pause that is still
+open. The JSON stores a security-scoped bookmark for persistent video access.
+Imported videos are not modified unless you explicitly trim them. If a video
+moves, use **Relink Video…** in the header or on the library row.
 
-The inspector summarizes analyzed solve and phase durations, pause time,
-pause count and longest pause, plus Rotation, Regrip, and Other counts. Click the
-longest pause to select it and seek to its start.
+## Phases
 
-The inspector has an optional editable scramble for the current solve. The library
-shows the count, best time, and mean time of completed solves (those with every phase in their selected method
-finished). If a video moves, use **Relink…** on its library row to choose the
-video again; the solve's analysis stays intact.
-
-## Solve segments
-
-Choose **Solve method** in the inspector before marking boundaries. Standard
-CFOP is the default; presets also support XCross, 2-look OLL, 2-look PLL, and
-all combinations of these variants. The phase sequence appears below the picker.
-XCross combines Cross and the first F2L pair into one phase; 2-look variants
-split OLL or PLL into two timed steps. Each solve remembers its method.
+Choose the method in the inspector before marking boundaries. Standard CFOP is
+the default; presets also support XCross, 2-look OLL, 2-look PLL, and all
+combinations. 2-look steps appear on the timeline as EO / CO / CP / EP.
 Changing a method after marking boundaries asks for confirmation and clears
-phase timings and case labels; annotations and the scramble are kept. Older
-solve files load as Standard CFOP.
+phase timings and cases; events and the scramble are kept.
 
+Press **M** at the start of the first phase, then at each phase change; the
+strip's button names the next step. There are no transition segments or gaps.
+Hover the line between two phases and drag its grip to move their shared
+boundary. Deleting a phase removes it and all later phases.
 
-Press **Next Segment** or **Shift+N** at the start of the first phase, then again
-after that phase is completed. Each press closes the current segment and immediately
-starts the next phase in the selected method. For Standard CFOP, this is Cross,
-F2L #1–4, OLL, then PLL. Press once more after the final phase and final
-AUF to close the solve. Recognition, setup moves, pauses, and other transitions
-remain inside the active segment. There are no transition segments or gaps.
+Pause events appear as spans in the event lane; the others are symbols
+(rotation, regrip, other). Drag a span to move it or its edges to resize it.
+Nearby point events group into a count menu.
 
-The **Solve** button uses this boundary workflow. **Cancel** discards an
-unfinished boundary. The list shows start, end, and duration. Click a segment
-in the list or its timeline block to seek to its start. The inspector moves its start
-or end boundary and updates the neighboring segment at that shared timestamp;
-it also changes the optional case label. Times are seconds. Deleting a segment
-removes it and all later segments so the remaining sequence stays continuous.
-Hover the divider between two completed segments and drag it to adjust their
-shared boundary. Both phase durations update together. To place an interval or
-segment edge on an exact frame, step the video to that frame and use **Start ←
-playhead** or **End ← playhead** in the inspector.
+## Cases
 
-Once all phases in the selected method are segmented, **Trim Video…** can remove
+Select a completed F2L, OLL or PLL phase (or press **C**) to tag its case.
+Type a case number or name and press Return, or click a diagram. Tagging an
+untagged phase moves on to the next untagged phase, so a whole solve can be tagged
+from the keyboard. F2L has a slot selector (FL / FR / BL / BR, relative to your
+grip at the start of that phase); a cyan outline marks the target slot.
+The selected case has a larger diagram with **Turn U** (records the angle you
+saw, without changing the case) and clear. Last-layer cases are drawn
+top-down with side stickers; drag the preview to inspect them in 3D.
+Diagrams use one reference color scheme; match shape and sticker relationships
+to your own colors.
+
+The catalog covers 41 basic F2L, 57 OLL and 21 PLL cases, their two-look
+families, and explicit skip states. F2L numbers and groups match
+[SpeedCubeDB](https://speedcubedb.com/a/3x3/F2L). All 21 PLLs use their
+conventional names (Aa … Z), and the seven corner-orientation cases are named
+(Sune, Anti-Sune, H, Pi, U, T, L). The remaining OLL cases still use local
+pattern numbers, not standard OLL numbers. Diagrams are generated locally from
+cubie descriptors, and saved selections use stable IDs. See the
+[case catalog conventions and validation guide](docs/case-catalog.md).
+
+Once all phases in the selected method are segmented, **Trim Video to Solve…** can remove
 footage before the first phase and after the final phase. It creates a smaller, app-managed copy and
 shifts the analysis timestamps to match. Annotations outside the retained range
 are removed; overlapping Pause annotations are clipped. The original remains on
@@ -217,5 +200,3 @@ for setup and verification guidance. Security issues should be reported accordin
 to [SECURITY.md](SECURITY.md).
 
 Licensed under the MIT License.
-
-The analysis inspector uses Overview, Details, and Tags tabs. Overview emphasizes total solve time and grouped phase totals; select a phase or event for detailed edits. The header’s ellipsis menu holds import, solve navigation, inspector visibility, and trimming. Playback shortcuts are shown in tooltips. Phases use distinct Cross, F2L, OLL, and PLL colors, and shared boundaries have visible drag handles with live timing feedback.

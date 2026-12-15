@@ -1,0 +1,97 @@
+import Foundation
+
+@main
+struct CaseCatalogChecks {
+    static func main() throws {
+        // Counts include an explicit solved/skip entry. These are independent
+        // combinatorial expectations, not snapshots of the generated catalog.
+        let expected = ["f2l": 42, "oll": 58, "pll": 22, "oll.edges": 4,
+                        "oll.corners": 8, "pll.corners": 3, "pll.edges": 5]
+        for (family, count) in expected {
+            let cases = CaseCatalog.all.filter { $0.family == family }
+            precondition(cases.count == count, "Incorrect size: \(family)")
+            precondition(Set(cases.map { $0.state.normalized.key }).count == count,
+                         "Equivalent cases duplicated: \(family)")
+        }
+        precondition(Set(CaseCatalog.all.map(\.id)).count == CaseCatalog.all.count)
+        for item in CaseCatalog.all {
+            precondition(CaseCatalog.find(item.id)?.state == item.state)
+            for turns in 0..<4 {
+                precondition(item.state.turned(turns).normalized == item.state.normalized)
+            }
+            precondition(item.state.turned(4) == item.state)
+            switch item.state {
+            case let .orientation(c, e):
+                precondition(c.count == 4 && e.count == 4)
+                precondition(c.allSatisfy { (0..<3).contains($0) } && c.reduce(0, +) % 3 == 0)
+                precondition(e.allSatisfy { (0..<2).contains($0) } && e.reduce(0, +) % 2 == 0)
+            case let .permutation(c, e):
+                precondition(c.sorted() == [0, 1, 2, 3] && e.sorted() == [0, 1, 2, 3])
+                precondition(CaseCatalog.parity(c) == CaseCatalog.parity(e))
+            case let .pair(c, t, e, f):
+                precondition((0..<5).contains(c) && (0..<5).contains(e))
+                precondition((0..<3).contains(t) && (0..<2).contains(f))
+            }
+        }
+        // U rotations are equivalent, but mirrored corner twists remain distinct.
+        let sune = CaseState.orientation(corners: [0, 1, 1, 1], edges: [0, 0, 0, 0])
+        let antiSune = CaseState.orientation(corners: [0, 2, 2, 2], edges: [0, 0, 0, 0])
+        precondition(sune.normalized != antiSune.normalized)
+        precondition(CaseCatalog.find("cfop.oll.v1.o0111-0000")?.state == sune)
+        // Names derived by scripts/generate-ll-names.py (Sune is the case R U R' U R U2 R' solves).
+        precondition(CaseCatalog.find("cfop.oll.v1.o0222-0000")?.name == "Sune")
+        precondition(CaseCatalog.find("cfop.oll.v1.o0111-0000")?.name == "Anti-Sune")
+        precondition(CaseCatalog.find("cfop.oll.corners.v1.o0222-0000")?.name == "Sune")
+        precondition(CaseCatalog.find("cfop.pll.edges.v1.p0123-0312")?.name == "Ua")
+        precondition(CaseCatalog.find("cfop.pll.v1.p0123-0312")?.name == "Ua perm")
+        let pllNames = CaseCatalog.cases(for: "pll").filter { $0.group != "Skip" }.map(\.name)
+        precondition(Set(pllNames).count == 21 && pllNames.allSatisfy { $0.hasSuffix(" perm") },
+                     "Every PLL has a conventional name")
+        precondition(Set(LastLayerNames.pll.values).count == 21)
+        for key in LastLayerNames.pll.keys { precondition(CaseCatalog.find("cfop.pll.v1.p" + key) != nil) }
+        for key in LastLayerNames.ocll.keys { precondition(CaseCatalog.find("cfop.oll.v1.o" + key) != nil) }
+        precondition(!CaseCatalog.cases(for: "oll.2").contains { $0.name.hasPrefix("Corner pattern") },
+                     "All seven corner-orientation cases are named")
+        precondition(CaseCatalog.find("cfop.f2l.v1.c4t0e4f0")?.name == "Pair solved")
+        precondition(F2LNumbering.entries.count == 41)
+        precondition(Set(F2LNumbering.entries.values.map(\.number)) == Set(1...41))
+        let f2lCases = CaseCatalog.cases(for: "f2l.1")
+        precondition(f2lCases.dropFirst().map(\.name) == (1...41).map { "F2L \($0)" })
+        // Reference fixtures: opposite three-move inserts and an edge above a solved corner.
+        precondition(CaseCatalog.find("cfop.f2l.v1.c0t2e1f1")?.name == "F2L 3")
+        precondition(CaseCatalog.find("cfop.f2l.v1.c0t1e2f0")?.name == "F2L 4")
+        precondition(CaseCatalog.find("cfop.f2l.v1.c4t0e0f0")?.referenceTurns == 3)
+        precondition(CaseCatalog.find("cfop.pll.v1.p0123-0123") != nil)
+        for template in SolveMethodTemplate.presets {
+            for phase in template.phases {
+                let applicable = CaseCatalog.cases(for: phase.id)
+                if ["cross", "xcross"].contains(phase.id) { precondition(applicable.isEmpty) }
+                else { precondition(!applicable.isEmpty) }
+            }
+        }
+        precondition(CaseCatalog.cases(for: "oll.custom").isEmpty)
+        precondition(CaseCatalog.cases(for: "oll.1").allSatisfy { $0.family == "oll.edges" })
+        precondition(CaseCatalog.cases(for: "pll.2").allSatisfy { $0.family == "pll.edges" })
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let id = "00000000-0000-0000-0000-000000000007"
+        let legacy = Data("""
+        {"id":"\(id)","type":2,"start":1,"end":2,"caseLabel":"old custom name"}
+        """.utf8)
+        var segment = try decoder.decode(SolveSegment.self, from: legacy)
+        precondition(segment.caseSelection == nil && segment.caseLabel == "old custom name")
+        segment.caseSelection = SolveCaseSelection(caseID: "cfop.f2l.v1.c0t0e0f0", recognitionTurns: 3, slot: "BL")
+        var restored = try decoder.decode(SolveSegment.self, from: encoder.encode(segment))
+        precondition(restored.caseSelection == segment.caseSelection)
+        precondition(restored.caseLabel == "old custom name")
+        // Unknown catalogs are preserved rather than dropped during a decode/save.
+        segment.caseSelection = SolveCaseSelection(caseID: "future.method.v2.example", recognitionTurns: nil, slot: nil)
+        restored = try decoder.decode(SolveSegment.self, from: encoder.encode(segment))
+        precondition(restored.caseSelection == segment.caseSelection)
+        segment.caseSelection = nil
+        restored = try decoder.decode(SolveSegment.self, from: encoder.encode(segment))
+        precondition(restored.caseSelection == nil)
+        print("Case catalog and persistence checks passed")
+    }
+}

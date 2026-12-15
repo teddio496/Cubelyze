@@ -142,15 +142,26 @@ struct SolveMethodTemplate: Identifiable, Hashable, Codable {
     }
 }
 
+struct SolveCaseSelection: Codable, Equatable {
+    var caseID: String
+    // Optional recognition-view offset, independent of identity and solving AUF.
+    var recognitionTurns: Int?
+    // Relative to the solver's grip at phase start; no physical face colors are stored.
+    var slot: String?
+}
+
 struct SolveSegment: Identifiable, Codable {
     let id: UUID
     let type: SolveSegmentType
     var start: Double
     var end: Double
     var caseLabel: String
+    var caseSelection: SolveCaseSelection?
     var duration: Double { end - start }
-    init(id: UUID = UUID(), type: SolveSegmentType, start: Double, end: Double, caseLabel: String) {
+    init(id: UUID = UUID(), type: SolveSegmentType, start: Double, end: Double, caseLabel: String,
+         caseSelection: SolveCaseSelection? = nil) {
         self.id = id; self.type = type; self.start = start; self.end = end; self.caseLabel = caseLabel
+        self.caseSelection = caseSelection
     }
 }
 
@@ -170,6 +181,7 @@ struct Solve: Identifiable, Codable {
     var phaseTemplate: SolveMethodTemplate { methodTemplate ?? .standard }
     var segments: [SolveSegment]
     var pendingSegment: PendingSegment?
+    var pendingAnnotation: PendingAnnotation?
     var annotations: [VideoAnnotation]
 
     init(id: UUID = UUID(), videoPath: String, videoBookmark: Data?,

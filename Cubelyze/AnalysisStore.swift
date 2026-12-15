@@ -23,6 +23,11 @@ struct AnalysisStore {
             to: solvesDirectory.appendingPathComponent("\(solve.id.uuidString).json"), options: .atomic)
     }
 
+    func delete(_ solve: Solve) throws {
+        let file = solvesDirectory.appendingPathComponent("\(solve.id.uuidString).json")
+        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+    }
+
     func resolveVideoURL(for solve: Solve) -> URL {
         var stale = false
         let bookmarked = solve.videoBookmark.flatMap {

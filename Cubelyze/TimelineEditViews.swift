@@ -6,6 +6,7 @@ struct TimelineIntervalBar: View {
     let annotation: VideoAnnotation
     let spanWidth: CGFloat
     let timelineWidth: CGFloat
+    var height: CGFloat = 26
 
     private enum Part { case start, end, body }
     @State private var hovered = false
@@ -24,11 +25,11 @@ struct TimelineIntervalBar: View {
         ZStack(alignment: .leading) {
             RoundedRectangle(cornerRadius: 3)
                 .fill(annotation.category.color.opacity(0.55))
-                .frame(width: spanWidth, height: 26)
+                .frame(width: spanWidth, height: height)
                 .overlay(alignment: .leading) {
-                    if spanWidth >= 75 {
-                        Text(annotation.category.title)
-                            .font(.caption)
+                    if spanWidth >= 64 {
+                        Text("\(annotation.category.title) \(String(format: "%.2f", annotation.timing.duration ?? 0))")
+                            .font(.caption2).monospacedDigit()
                             .lineLimit(1)
                             .padding(.horizontal, 4)
                     }
@@ -38,9 +39,8 @@ struct TimelineIntervalBar: View {
                         RoundedRectangle(cornerRadius: 3).stroke(.primary, lineWidth: 2)
                     }
                 }
-                .frame(width: max(18, spanWidth), height: 26, alignment: .leading)
+                .frame(width: max(18, spanWidth), height: height, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture { playback.selectAnnotation(annotation) }
                 .gesture(drag(.body))
                 .offset(x: 9)
 
@@ -49,7 +49,7 @@ struct TimelineIntervalBar: View {
                 handle(.end).offset(x: spanWidth)
             }
         }
-        .frame(width: max(18, spanWidth) + 18, height: 26, alignment: .leading)
+        .frame(width: max(18, spanWidth) + 18, height: height, alignment: .leading)
         .onHover { inside in
             hovered = inside
             (inside ? NSCursor.openHand : NSCursor.arrow).set()
@@ -73,19 +73,24 @@ struct TimelineIntervalBar: View {
     private func handle(_ part: Part) -> some View {
         Capsule()
             .fill(.primary)
-            .frame(width: 3, height: 19)
-            .frame(width: 18, height: 26)
+            .frame(width: 3, height: height - 6)
+            .frame(width: 18, height: height)
             .contentShape(Rectangle())
             .onHover { inside in (inside ? NSCursor.resizeLeftRight : NSCursor.openHand).set() }
             .gesture(drag(part))
             .help(part == .start ? "Adjust start" : "Adjust end")
     }
 
+    // One gesture handles both click (select + seek) and drag, so a drag recognizer never swallows clicks.
     private func drag(_ part: Part) -> some Gesture {
-        DragGesture(minimumDistance: 2, coordinateSpace: .global)
-            .onChanged { value in apply(part, translation: value.translation.width, commit: false) }
+        DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { value in
+                guard dragOrigin != nil || abs(value.translation.width) >= 2 else { return }
+                apply(part, translation: value.translation.width, commit: false)
+            }
             .onEnded { value in
-                apply(part, translation: value.translation.width, commit: true)
+                if dragOrigin == nil { playback.selectAnnotation(annotation) }
+                else { apply(part, translation: value.translation.width, commit: true) }
                 dragOrigin = nil
                 activePart = nil
             }
@@ -126,6 +131,7 @@ struct TimelineSegmentBoundary: View {
     @ObservedObject var playback: PlaybackModel
     let right: SolveSegment
     let timelineWidth: CGFloat
+    var height: CGFloat = 42
 
     @State private var hovered = false
     @State private var origin: Double?
@@ -140,13 +146,16 @@ struct TimelineSegmentBoundary: View {
             }
             Capsule()
                 .fill(right.type.color)
-                .frame(width: hovered || dragging ? 4 : 2, height: 42)
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 8, weight: .bold)).rotationEffect(.degrees(90))
-                .padding(.vertical, 5).padding(.horizontal, 2)
-                .background(.regularMaterial, in: Capsule())
+                .frame(width: hovered || dragging ? 4 : 1, height: height)
+            // The grip appears only while it can be used, so it never hides phase labels.
+            if hovered || dragging {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 8, weight: .bold)).rotationEffect(.degrees(90))
+                    .padding(.vertical, 5).padding(.horizontal, 2)
+                    .background(.regularMaterial, in: Capsule())
+            }
         }
-        .frame(width: 18, height: 42)
+        .frame(width: 12, height: height)
         .contentShape(Rectangle())
         .onHover { inside in
             hovered = inside
