@@ -302,6 +302,7 @@ extension CubeCase {
     /// Compact label for timeline blocks and grid tiles.
     var shortName: String {
         if family == "f2l", name.hasPrefix("F2L ") { return "#" + name.dropFirst(4) }
+        if family == "oll", name.hasPrefix("OLL "), Int(name.dropFirst(4)) != nil { return "#" + name.dropFirst(4) }
         if name.hasSuffix(" perm") { return String(name.dropLast(5)) }
         if let range = name.range(of: " pattern ") { return "pattern " + name[range.upperBound...] }
         return name
@@ -329,7 +330,7 @@ struct CasePicker: View {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         // A bare number matches that case number exactly ("5" → F2L 5 / OLL 5), not 15, 25…
         if let number = Int(search) {
-            let exact = cases.filter { $0.name.hasSuffix(" \(number)") }
+            let exact = cases.filter { $0.name.hasSuffix(" \(number)") || $0.aliases.contains("OLL \(number)") }
             if !exact.isEmpty { return exact + cases.filter { !exact.map(\.id).contains($0.id) && $0.matches(search) } }
         }
         return cases.filter { (group == "All" || $0.group == group) && $0.matches(search) }

@@ -42,19 +42,27 @@ specifies the reference U alignment, including the corner-in-slot cases.
 Saved v1 descriptor IDs are unchanged. Previous Cubelyze F2L pattern labels remain
 search aliases; numbers never determine persistence identity.
 
-**Last-layer names:** all 21 PLLs (Aa … Z) and the seven corner-orientation (OCLL)
-cases (H 21, Pi 22, U 23, T 24, L 25, Anti-Sune 26, Sune 27) carry conventional
-names. `scripts/generate-ll-names.py` derives them: each name's widely published
+**Last-layer names:** all 21 PLLs (Aa … Z) carry conventional names. All 57 OLL
+cases carry their standard numbers ("OLL 45"), and the seven corner-orientation
+(OCLL) cases keep their names (H 21, Pi 22, U 23, T 24, L 25, Anti-Sune 26,
+Sune 27) with "OLL n" as an alias. `scripts/generate-ll-names.py` derives them: each name's widely published
 solving algorithm is inverted and applied to a solved cube in a local sticker
 simulator, and the resulting state is normalized with the same rules as
 `CaseCatalog.swift`. Self-checks: every algorithm must leave F2L solved (and,
 for PLL, the last layer oriented), the names must give 21 distinct PLL orbits,
 and Ua/Ub, Ja/Jb, Ra and Aa were cross-checked with a second, independent
-algorithm. The algorithms are identification inputs, not recommendations.
+algorithm. Wide-move and slice algorithms are re-oriented by their centers
+before the last layer is read. OLL numbers must cover all 57 cases. They must
+also match structural facts that do not depend on any one algorithm: the dot
+cases are 1–4 and 17–20, OCLL is 21–27, and all corners are oriented in 20, 28
+and 57. The count of oriented corners must also match per number. Thirty-one
+numbers, including at least one side of every mirror pair, are confirmed by a
+second, differently built algorithm, because an F2L check alone cannot catch
+two swapped numbers. The algorithms are identification inputs, not recommendations.
 This derivation corrected two earlier hand labels, which had **Sune/Anti-Sune**
 and **Ua/Ub** swapped. Only display names changed; IDs did not. Earlier local
-labels (`OLL pattern N`, `PLL pattern N`) remain search aliases. The other 50 OLL
-cases still use local pattern numbers, which are **not** standard OLL numbers.
+labels (`OLL pattern N`, `PLL pattern N`) remain search aliases; they are local
+enumeration order, not standard numbers. OLL lists sort by standard number.
 PLLs are grouped as Edges only / Corners only / Adjacent swap / Diagonal swap.
 Search matches names, group labels, aliases, and stable IDs. A bare number
 searches for that exact case number first.
@@ -216,7 +224,6 @@ Manual review should cover:
    layout at the minimum supported window size. Scroll during playback and after
    switching slots, and compare initial versus cached thumbnail scrolling.
 
-A future mapping to standard OLL numbers 1–57 can extend
-`scripts/generate-ll-names.py` with one algorithm per number. It should
-cross-check mirror pairs with a second algorithm, because the simulator's F2L
-check cannot catch two swapped numbers.
+To change an OLL number or PLL name, edit the algorithm tables in
+`scripts/generate-ll-names.py`, run it, and paste the printed tables into
+`LastLayerNames`. Its assertions must pass first.

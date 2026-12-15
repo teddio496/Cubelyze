@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Derive conventional PLL / OCLL names for Cubelyze's locally enumerated last-layer descriptors.
+"""Derive conventional PLL names and OLL numbers for Cubelyze's locally enumerated last-layer descriptors.
 
 Each name comes from a widely published solving algorithm. The inverse algorithm is applied
 to a solved cube in a small local sticker simulator, and the resulting last-layer state is normalized
 with the same rules as CaseCatalog.swift. The algorithms are identification inputs only, never
 user-facing recommendations. No third-party images or sticker data are used.
 
+Algorithms with wide moves or slices leave the cube rotated; the result is re-oriented by its
+centers before reading the last layer, exactly as a solver would hold it.
+
 Self-checks: every algorithm must keep F2L solved (and, for PLL, the last layer oriented). Each
-name must map to a distinct descriptor. All 21 nontrivial PLL patterns must be covered.
+name must map to a distinct descriptor. All 21 nontrivial PLL patterns and all 57 OLL patterns
+must be covered. OLL numbers are also checked against structural facts that do not depend on
+any single algorithm: which numbers are dot cases, which have all edges oriented (OCLL), which
+have all corners oriented, and how many corners each case has oriented.
 
 Usage: python3 scripts/generate-ll-names.py   (prints Swift dictionary entries)
 """
@@ -91,6 +97,19 @@ def centers_home(cube):
     return all(color_at(cube, n, n) == f for f, n in N.items())
 
 
+def reorient(cube):
+    """Whole-cube rotation that puts every center home (undoes net x/y/z from wide moves)."""
+    for first in ('', 'x', 'x2', "x'", 'z', "z'"):
+        for second in ('', 'y', 'y2', "y'"):
+            turned = cube
+            for token in (first, second):
+                if token:
+                    turned = turn(turned, token)
+            if centers_home(turned):
+                return turned
+    raise AssertionError('centers cannot be re-oriented')
+
+
 def f2l_solved(cube):
     return all(c == FACE_OF[n] for p, st in cube if p[1] <= 0 for n, c in st)
 
@@ -169,6 +188,103 @@ OCLL = {
 }
 
 
+# One common algorithm per OLL number; only used to construct the case.
+OLL = {
+    1: "R U2 R2 F R F' U2 R' F R F'", 2: "F R U R' U' F' f R U R' U' f'",
+    3: "f R U R' U' f' U' F R U R' U' F'", 4: "f R U R' U' f' U F R U R' U' F'",
+    5: "r' U2 R U R' U r", 6: "r U2 R' U' R U' r'", 7: "r U R' U R U2 r'", 8: "l' U' L U' L' U2 l",
+    9: "R U R' U' R' F R2 U R' U' F'", 10: "R U R' U R' F R F' R U2 R'",
+    11: "r U R' U R' F R F' R U2 r'", 12: "M' R' U' R U' R' U2 R U' R r'",
+    13: "F U R U' R2 F' R U R U' R'", 14: "R' F R U R' F' R F U' F'",
+    15: "r' U' r R' U' R U r' U r", 16: "r U r' R U R' U' r U' r'",
+    17: "R U R' U R' F R F' U2 R' F R F'", 18: "r U R' U R U2 r2 U' R U' R' U2 r",
+    19: "r' R U R U R' U' M' R' F R F'", 20: "r U R' U' M2 U R U' R' U' M'",
+    21: "R U2 R' U' R U R' U' R U' R'", 22: "R U2 R2 U' R2 U' R2 U2 R",
+    23: "R2 D R' U2 R D' R' U2 R'", 24: "r U R' U' r' F R F'", 25: "F' r U R' U' r' F R",
+    26: "R U2 R' U' R U' R'", 27: "R U R' U R U2 R'", 28: "r U R' U' r' R U R U' R'",
+    29: "R U R' U' R U' R' F' U' F R U R'", 30: "F R' F R2 U' R' U' R U R' F2",
+    31: "R' U' F U R U' R' F' R", 32: "L U F' U' L' U L F L'", 33: "R U R' U' R' F R F'",
+    34: "R U R2 U' R' F R U R U' F'", 35: "R U2 R2 F R F' R U2 R'",
+    36: "L' U' L U' L' U L U L F' L' F", 37: "F R' F' R U R U' R'",
+    38: "R U R' U R U' R' U' R' F R F'", 39: "L F' L' U' L U F U' L'", 40: "R' F R U R' U' F' U R",
+    41: "R U R' U R U2 R' F R U R' U' F'", 42: "R' U' R U' R' U2 R F R U R' U' F'",
+    43: "F' U' L' U L F", 44: "F U R U' R' F'", 45: "F R U R' U' F'", 46: "R' U' R' F R F' U R",
+    47: "R' U' R' F R F' R' F R F' U R", 48: "F R U R' U' R U R' U' F'",
+    49: "r U' r2 U r2 U r2 U' r", 50: "r' U r2 U' r2 U' r2 U r'",
+    51: "F U R U' R' U R U' R' F'", 52: "R U R' U R U' B U' B' R'",
+    53: "l' U2 L U L' U' L U L' U l", 54: "r U2 R' U' R U R' U' R U' r'",
+    55: "R' F R U R U' R2 F' R2 U' R' U R U R'", 56: "r' U' r U' R' U R U' R' U R r' U r",
+    57: "R U R' U' M' U R U' r'",
+}
+
+# A second, differently built algorithm for most cases (including every mirror pair).
+# Each must land on the same number as the primary algorithm.
+OLL_CROSS_CHECK = {
+    2: "F R U R' U' S R U R' U' f'",
+    3: "r' R2 U R' U r U2 r' U M'",
+    4: "M U' r U2 r' U' R U' R2 r",
+    6: "l U2 L' U' L U' l'",
+    7: "l U L' U L U2 l'",
+    8: "R U2 R' U2 R' F R F'",
+    9: "R' U' R U' R' U R' F R F' U R",
+    10: "R U R' y R' F R U' R' F' R",
+    11: "M R U R' U R U2 R' U M'",
+    13: "r U' r' U' r U r' F' U F",
+    15: "l' U' l L' U' L U l' U l",
+    17: "F R' F' R2 r' U R U' R' U' M'",
+    18: "R U2 R2 F R F' U2 M' U R U' r'",
+    19: "M U R U R' U' M' R' F R F'",
+    29: "r2 D' r U r' D r2 U' r' U' r",
+    30: "r' D' r U' r' D r2 U' r' U r U r'",
+    32: "S R U R' U' R' F R f'",
+    34: "R U R' U' B' R' F R F' B",
+    37: "F R U' R' U' R U R' F'",
+    39: "R U R' F' U' F U R U2 R'",
+    43: "R' U' F' U F R",
+    44: "f R U R' U' f'",
+    47: "F' L' U' L U L' U' L U F",
+    49: "R B' R2 F R2 B R2 F' R",
+    50: "R' F R2 B' R2 F' R2 B R'",
+    51: "f R U R' U' R U R' U' f'",
+    52: "R' F' U' F U' R U R' U R",
+    53: "r' U' R U' R' U R U' R' U2 r",
+    54: "r U R' U R U' R' U R U2 r'",
+    55: "R U2 R2 U' R U' R' U2 F R F'",
+    56: "F R U R' U' R F' r U R' U' r'",
+}
+
+# Structural facts about the standard numbering (independent of the algorithms above).
+OLL_DOTS = {1, 2, 3, 4, 17, 18, 19, 20}
+OLL_CROSS = set(range(21, 28))
+OLL_CORNERS_ORIENTED = {20, 28, 57}
+OLL_ONE_CORNER = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 26, 27}
+OLL_NO_CORNER = {1, 2, 21, 22} | set(range(47, 57))
+
+
+def oll_numbers():
+    numbers = {}
+    for number, alg in OLL.items():
+        cube = reorient(run(alg))
+        assert f2l_solved(cube), f"OLL {number}: F2L disturbed (algorithm transcription error)"
+        c, ct, e, et = last_layer(cube)
+        oriented_edges, oriented_corners = et.count(0), ct.count(0)
+        assert (oriented_edges == 0) == (number in OLL_DOTS), f"OLL {number}: dot mismatch"
+        assert (oriented_edges == 4) == (number in OLL_CROSS), f"OLL {number}: cross mismatch"
+        assert (oriented_corners == 4) == (number in OLL_CORNERS_ORIENTED), f"OLL {number}: corners"
+        assert (oriented_corners == 1) == (number in OLL_ONE_CORNER), f"OLL {number}: one corner"
+        assert (oriented_corners == 0) == (number in OLL_NO_CORNER), f"OLL {number}: no corner"
+        k = normalized('o', ct, et)
+        assert k != 'o0000-0000' and k not in numbers, f"OLL {number} duplicates OLL {numbers.get(k)}"
+        numbers[k] = number
+    assert len(numbers) == 57
+    for number, alg in OLL_CROSS_CHECK.items():
+        cube = reorient(run(alg))
+        assert f2l_solved(cube), f"OLL {number} cross-check: F2L disturbed"
+        c, ct, e, et = last_layer(cube)
+        assert numbers.get(normalized('o', ct, et)) == number, f"OLL {number}: cross-check disagrees"
+    return numbers
+
+
 def main():
     seen = {}
     lines = []
@@ -198,6 +314,14 @@ def main():
         lines.append(f'        "{k[1:]}": ("{name}", {number}),')
     print('    // OCLL: orientation key → (name, OLL number)')
     print('\n'.join(sorted(lines)))
+    numbers = oll_numbers()
+    for (name, number), alg in OCLL.items():
+        cube = run(alg)
+        assert numbers[normalized('o', *last_layer(cube)[1::2])] == number, name
+    print('    // OLL: orientation key → standard number')
+    entries = sorted(numbers.items(), key=lambda item: item[1])
+    for row in range(0, len(entries), 4):
+        print('        ' + ' '.join(f'"{k[1:]}": {n},' for k, n in entries[row:row + 4]))
 
 
 if __name__ == '__main__':

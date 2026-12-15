@@ -75,6 +75,7 @@ or pinch; drag a zoomed picture to pan.
 | ← / → | Step one frame |
 | ⇧← / ⇧→ | Seek one second |
 | M or ⇧N | Mark the next phase boundary |
+| S | Skip the running phase (it was not needed, e.g. an OLL or PLL skip) |
 | 1 / 2 / 3 / 4 | Pause (press again to end) / Rotation / Regrip / Other |
 | C | Tag the case of the selected phase (or the phase at the playhead) |
 | [ / ] | Select previous / next phase |
@@ -98,7 +99,7 @@ The inspector follows the selection; it has no tabs:
 Each solve autosaves as human-readable JSON in
 `~/Library/Application Support/Cubelyze/Solves`, including a pause that is still
 open. The JSON stores a security-scoped bookmark for persistent video access.
-Imported videos are not modified unless you explicitly trim them. If a video
+Cubelyze never modifies or deletes imported videos on its own. If a video
 moves, use **Relink Video…** in the header or on the library row.
 
 ## Phases
@@ -113,6 +114,12 @@ Press **M** at the start of the first phase, then at each phase change; the
 strip's button names the next step. There are no transition segments or gaps.
 Hover the line between two phases and drag its grip to move their shared
 boundary. Deleting a phase removes it and all later phases.
+
+If a phase was not needed (an OLL skip, a pre-solved F2L pair, a PLL skip),
+press **S** or **Skip** while it runs. It is recorded with zero length, tagged
+with the step's skip case, and the next phase starts at the same moment. A
+skipped phase shows as a thin "skip" marker and moves with its boundary. To
+time it after all, delete it and mark it again.
 
 Pause events appear as spans in the event lane; the others are symbols
 (rotation, regrip, other). Drag a span to move it or its edges to resize it.
@@ -134,21 +141,20 @@ to your own colors.
 The catalog covers 41 basic F2L, 57 OLL and 21 PLL cases, their two-look
 families, and explicit skip states. F2L numbers and groups match
 [SpeedCubeDB](https://speedcubedb.com/a/3x3/F2L). All 21 PLLs use their
-conventional names (Aa … Z), and the seven corner-orientation cases are named
-(Sune, Anti-Sune, H, Pi, U, T, L). The remaining OLL cases still use local
-pattern numbers, not standard OLL numbers. Diagrams are generated locally from
+conventional names (Aa … Z). OLLs use the standard numbers 1–57 (type **45**
+for OLL 45), and the seven corner-orientation cases keep their names (Sune 27,
+Anti-Sune 26, H, Pi, U, T, L). Diagrams are generated locally from
 cubie descriptors, and saved selections use stable IDs. See the
 [case catalog conventions and validation guide](docs/case-catalog.md).
 
-Once all phases in the selected method are segmented, **Trim Video to Solve…** can remove
-footage before the first phase and after the final phase. It creates a smaller, app-managed copy and
-shifts the analysis timestamps to match. Annotations outside the retained range
-are removed; overlapping Pause annotations are clipped. The original remains on
-disk for **Undo Trim** during the current app session. On normal quit (or on the
-next launch after an interrupted session), Cubelyze deletes the original only
-after checking that the saved solve uses the trimmed copy and no other solve
-uses the original. Trimming temporarily requires space for both files; if the
-export cannot save disk space, it is discarded and the original stays active.
+Once all phases in the selected method are segmented, **Trim Video to Solve…** makes a
+smaller, app-managed copy without the footage before the first phase and after the last
+one, and shifts the timestamps to match. Trimming never deletes or changes your original:
+**Undo Trim** works across launches. It shifts your later edits back and restores
+annotations the trim removed or clipped. To free the space, choose **Delete Original
+Video…**, which moves the original to the Trash after confirmation. Cubelyze refuses if
+another solve uses that file. Removing a trimmed solve from the library deletes only the
+app-managed copy. If the copy would not be smaller than the original, it is discarded.
 
 ## Build
 

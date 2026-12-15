@@ -196,10 +196,9 @@ struct TimelineSegmentBoundary: View {
         }
         guard let origin else { return }
         dragging = true
-        let left = playback.segments[index - 1]
-        let currentRight = playback.segments[index]
+        guard let range = playback.sharedBoundaryRange(before: right.id) else { return }
         let proposed = origin + Double(translation / timelineWidth) * playback.duration
-        let time = min(max(left.start + 0.001, proposed), currentRight.end - 0.001)
+        let time = min(max(range.lowerBound, proposed), range.upperBound)
         guard playback.moveSharedBoundary(before: right.id, to: time, commit: commit) else { return }
         playback.seekForTimelineEdit(to: time, final: commit)
     }

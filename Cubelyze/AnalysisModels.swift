@@ -158,6 +158,8 @@ struct SolveSegment: Identifiable, Codable {
     var caseLabel: String
     var caseSelection: SolveCaseSelection?
     var duration: Double { end - start }
+    /// A phase the solver did not need (e.g. OLL skip): recorded with zero length.
+    var isSkipped: Bool { end <= start }
     init(id: UUID = UUID(), type: SolveSegmentType, start: Double, end: Double, caseLabel: String,
          caseSelection: SolveCaseSelection? = nil) {
         self.id = id; self.type = type; self.start = start; self.end = end; self.caseLabel = caseLabel
@@ -168,6 +170,17 @@ struct SolveSegment: Identifiable, Codable {
 struct PendingSegment: Codable { let type: SolveSegmentType; let start: Double }
 struct PendingAnnotation: Codable { let category: AnnotationCategory; let start: Double }
 
+/// Where a trimmed solve came from. The original file is never deleted by trimming,
+/// so Undo Trim keeps working across launches until the user deletes the original.
+struct TrimOrigin: Codable {
+    var videoPath: String
+    var videoBookmark: Data?
+    /// Seconds removed from the start: trimmed time + offset = original time.
+    var offset: Double
+    /// Annotations that were dropped or clipped by the trim, in original-video time.
+    var annotations: [VideoAnnotation]
+}
+
 struct Solve: Identifiable, Codable {
     let id: UUID
     var videoPath: String
@@ -177,6 +190,7 @@ struct Solve: Identifiable, Codable {
     var scramble: String?
     var lastPosition: Double?
     var trimmedAt: Date?
+    var trimOrigin: TrimOrigin?
     var methodTemplate: SolveMethodTemplate?
     var phaseTemplate: SolveMethodTemplate { methodTemplate ?? .standard }
     var segments: [SolveSegment]

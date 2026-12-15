@@ -1,16 +1,6 @@
 import AVFoundation
 import Foundation
 
-struct PendingTrimReceipt: Codable {
-    let solveID: UUID
-    let originalPath: String
-    let originalBookmark: Data?
-    let originalSize: Int64
-    let originalModificationDate: Date?
-    let originalFileNumber: UInt64?
-    let trimmedPath: String
-}
-
 enum VideoTrimError: LocalizedError {
     case unsupportedFormat
     case invalidOutput
@@ -37,10 +27,6 @@ struct VideoTrimStore {
 
     private var trimmedDirectory: URL {
         baseDirectory.appendingPathComponent("Trimmed", isDirectory: true)
-    }
-
-    private var receiptsDirectory: URL {
-        baseDirectory.appendingPathComponent("PendingTrims", isDirectory: true)
     }
 
     func fingerprint(for url: URL) throws -> (size: Int64, modified: Date?, fileNumber: UInt64?) {
@@ -97,22 +83,10 @@ struct VideoTrimStore {
         return (output, exportedDuration, outputSize)
     }
 
-    func saveReceipt(_ receipt: PendingTrimReceipt) throws {
-        try files.createDirectory(at: receiptsDirectory, withIntermediateDirectories: true)
-        let data = try JSONEncoder().encode(receipt)
-        try data.write(to: receiptURL(for: receipt.solveID), options: .atomic)
-    }
-
-    func receipts() throws -> [PendingTrimReceipt] {
-        guard files.fileExists(atPath: receiptsDirectory.path) else { return [] }
-        return try files.contentsOfDirectory(at: receiptsDirectory, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "json" }
-            .map { try JSONDecoder().decode(PendingTrimReceipt.self, from: Data(contentsOf: $0)) }
-    }
-
-    func removeReceipt(for solveID: UUID) throws {
-        let url = receiptURL(for: solveID)
-        if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
+    /// Earlier versions queued originals for deletion on quit. Trimming no longer
+    /// deletes anything, so leftover queue entries are simply dropped.
+    func removeLegacyDeletionQueue() {
+        try? files.removeItem(at: baseDirectory.appendingPathComponent("PendingTrims", isDirectory: true))
     }
 
     func discardTrimmedFile(at url: URL) throws {
@@ -122,7 +96,4 @@ struct VideoTrimStore {
         if files.fileExists(atPath: url.path) { try files.removeItem(at: url) }
     }
 
-    private func receiptURL(for solveID: UUID) -> URL {
-        receiptsDirectory.appendingPathComponent("\(solveID.uuidString).json")
-    }
 }

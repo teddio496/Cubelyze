@@ -51,6 +51,7 @@ private struct PhaseSplitBar: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let segments = self.segments.filter { !$0.isSkipped }
             let total = segments.reduce(0) { $0 + max(0, $1.duration) }
             let width = geometry.size.width * CGFloat(scale.map { $0 > 0 ? min(1, total / $0) : 1 } ?? 1)
             HStack(spacing: 1) {
@@ -190,7 +191,7 @@ private struct SolveLibrary: View {
                 .frame(width: 230, alignment: .leading)
                 PhaseSplitBar(segments: solve.segments, scale: longest)
                     .frame(maxWidth: .infinity)
-                    .help(solve.segments.map { "\($0.type.shortTitle) \(seconds($0.duration))" }.joined(separator: " · "))
+                    .help(solve.segments.map { "\($0.type.shortTitle) \($0.isSkipped ? "skip" : seconds($0.duration))" }.joined(separator: " · "))
                 Text(taggable == 0 ? "" : "\(solve.taggedCount)/\(taggable)")
                     .font(.caption).monospacedDigit().foregroundStyle(solve.taggedCount == taggable && taggable > 0 ? .primary : .secondary)
                     .frame(width: 36, alignment: .trailing)
@@ -326,6 +327,7 @@ private struct ReviewScreen: View {
     @ObservedObject var playback: PlaybackModel
     @AppStorage("ShowsInspector") private var showsInspector = true
     @State private var confirmsTrim = false
+    @State private var confirmsDeleteOriginal = false
     @State private var zoom: CGFloat = 1
     @State private var focusPlayhead = false
 
@@ -359,7 +361,13 @@ private struct ReviewScreen: View {
             Button("Trim Video") { Task { await playback.trimCompletedSolve() } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Video before the first phase and after the final phase will be removed from the active copy. The original stays available for Undo until you quit Cubelyze, then is permanently deleted. Annotations outside the solve will also be removed.")
+            Text("Cubelyze makes a copy without the video before the first phase and after the last one. Your original file is not changed, and Undo Trim stays available until you delete it.")
+        }
+        .confirmationDialog("Move the original video to the Trash?", isPresented: $confirmsDeleteOriginal) {
+            Button("Move to Trash", role: .destructive) { playback.deleteTrimOriginal() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The trimmed copy stays in your library. After this, the trim can no longer be undone.")
         }
     }
 
@@ -394,8 +402,12 @@ private struct ReviewScreen: View {
             Menu {
                 Button("Import Video…", action: playback.chooseVideo).keyboardShortcut("o")
                 Divider()
-                if playback.canUndoTrim { Button("Undo Trim") { playback.undoTrim() } }
-                else { Button("Trim Video to Solve…") { confirmsTrim = true }.disabled(playback.trimRange == nil) }
+                if playback.canUndoTrim {
+                    Button("Undo Trim") { playback.undoTrim() }
+                    Button("Delete Original Video…") { confirmsDeleteOriginal = true }
+                } else {
+                    Button("Trim Video to Solve…") { confirmsTrim = true }.disabled(playback.trimRange == nil)
+                }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuIndicator(.hidden).fixedSize()
         }
@@ -440,6 +452,9 @@ private struct AnalysisVideoView: View {
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+            .contentShape(Rectangle())
+            // Clicking the footage leaves any text field so review keys work again.
+            .simultaneousGesture(TapGesture().onEnded { NSApp.keyWindow?.makeFirstResponder(nil) })
             .overlay(alignment: .bottomTrailing) {
                 if hovering || zoom > 1 {
                     HStack(spacing: 6) {
@@ -467,7 +482,7 @@ private struct AnalysisOverlay: View {
         let time = playback.overlayTime
         let segment = playback.segments.first { $0.start <= time && time < $0.end }
         let caseName = segment?.caseSelection.flatMap { CaseCatalog.find($0.caseID) }
-            .map { $0.family == "f2l" ? "case \($0.shortName)" : $0.name }
+            .map { $0.shortName.hasPrefix("#") ? "case \($0.shortName)" : $0.name }
         let pending = playback.pendingAnnotation.flatMap { $0.start <= time ? $0 : nil }
         if playback.overlaySegmentType != nil || !playback.overlayIntervals.isEmpty || pending != nil || !playback.overlayPointEvents.isEmpty {
             HStack(spacing: 6) {
@@ -539,7 +554,9 @@ private struct ControlStrip: View {
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
             Divider().frame(height: 16)
             markButton
-            if playback.pendingSegment != nil {
+            if let pending = playback.pendingSegment {
+                Button("Skip") { playback.skipPendingPhase() }
+                    .help("\(pending.type.title) was not needed (e.g. OLL skip) · S")
                 Button { playback.cancelPendingSegment() } label: { Image(systemName: "xmark") }
                     .help("Cancel the running phase")
             }
@@ -716,7 +733,25 @@ private struct ReviewTimeline: View {
             RoundedRectangle(cornerRadius: 3).fill(.secondary.opacity(0.08))
                 .contentShape(Rectangle())
                 .onTapGesture { playback.clearSelection() }
-            ForEach(playback.segments) { segment in
+            ForEach(playback.segments.filter(\.isSkipped)) { segment in
+                let selected = playback.selectedSegmentID == segment.id
+                Button { playback.selectSegment(segment) } label: {
+                    Rectangle().fill(segment.type.color.opacity(selected ? 1 : 0.6))
+                        .frame(width: 3, height: phaseHeight)
+                        // Badge hangs left of the line, in the earlier block's empty corner,
+                        // so the next phase's label stays readable.
+                        .overlay(alignment: .bottomTrailing) {
+                            Text("skip").font(.system(size: 8, weight: .semibold))
+                                .padding(.horizontal, 2).background(segment.type.color, in: RoundedRectangle(cornerRadius: 2))
+                                .foregroundStyle(.white).fixedSize().padding(.bottom, 2)
+                        }
+                }
+                .buttonStyle(.plain)
+                .help("\(segment.type.title) skipped at \(PlaybackModel.timestamp(segment.start))")
+                .accessibilityLabel("\(segment.type.title) skipped")
+                .offset(x: x(segment.start, width: width) - 1.5)
+            }
+            ForEach(playback.segments.filter { !$0.isSkipped }) { segment in
                 let blockWidth = max(2, x(segment.end, width: width) - x(segment.start, width: width))
                 let selected = playback.selectedSegmentID == segment.id
                 let caseName = segment.caseSelection.flatMap { CaseCatalog.find($0.caseID)?.shortName }
@@ -745,7 +780,8 @@ private struct ReviewTimeline: View {
                 .accessibilityLabel("\(segment.type.title), \(PlaybackModel.timestamp(segment.duration))\(caseName.map { ", case \($0)" } ?? "")")
                 .offset(x: x(segment.start, width: width))
             }
-            ForEach(playback.segments.dropFirst()) { segment in
+            // One handle per boundary: skipped phases sitting on it move with it.
+            ForEach(zip(playback.segments, playback.segments.dropFirst()).filter { !$0.0.isSkipped }.map(\.1)) { segment in
                 TimelineSegmentBoundary(playback: playback, right: segment, timelineWidth: width, height: phaseHeight)
                     .offset(x: x(segment.start, width: width) - 6)
             }
@@ -894,7 +930,7 @@ private struct SolveSummary: View {
 
     @ViewBuilder private var content: some View {
         if playback.segments.isEmpty && playback.pendingSegment == nil {
-            Text("Play to the moment inspection ends, then press M to start \(playback.phaseTemplate.phases.first?.title ?? "the first phase"). Press M at each phase change. 1 Pause (press again to end) · 2 Rotation · 3 Regrip · 4 Other · C tag case · L loop.")
+            Text("Play to the moment inspection ends, then press M to start \(playback.phaseTemplate.phases.first?.title ?? "the first phase"). Press M at each phase change, S if a phase was skipped. 1 Pause (press again to end) · 2 Rotation · 3 Regrip · 4 Other · C tag case · L loop.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(alignment: .firstTextBaseline) {
@@ -963,11 +999,15 @@ private struct SolveSummary: View {
                         .font(.caption).foregroundStyle(caseName == nil ? .tertiary : .secondary).lineLimit(1)
                 }
                 Spacer(minLength: 2)
-                if total > 0 {
-                    Text("\(Int((segment.duration / total * 100).rounded()))%")
-                        .font(.caption).foregroundStyle(.tertiary)
+                if segment.isSkipped {
+                    Text("skipped").foregroundStyle(.secondary)
+                } else {
+                    if total > 0 {
+                        Text("\(Int((segment.duration / total * 100).rounded()))%")
+                            .font(.caption).foregroundStyle(.tertiary)
+                    }
+                    Text(seconds(segment.duration)).monospacedDigit().frame(minWidth: 40, alignment: .trailing)
                 }
-                Text(seconds(segment.duration)).monospacedDigit().frame(minWidth: 40, alignment: .trailing)
             }
             .font(.callout)
             .padding(.vertical, 3)
@@ -1017,7 +1057,7 @@ private struct PhaseInspector: View {
             .onAppear(perform: resetFields)
             .onChange(of: current.start) { _, _ in resetFields() }
             .onChange(of: current.end) { _, _ in resetFields() }
-            .onDisappear { if noteText != current.caseLabel { apply() } }
+            .onDisappear { if !current.isSkipped, noteText != current.caseLabel { apply() } }
             .confirmationDialog("Delete this phase and all later phases?", isPresented: $confirmsDelete) {
                 Button("Delete Phases", role: .destructive) { playback.deleteSegment(segment) }
             }
@@ -1025,20 +1065,25 @@ private struct PhaseInspector: View {
 
     @ViewBuilder private var content: some View {
         InspectorHeader(color: segment.type.color, title: segment.type.title,
-                        detail: seconds(current.duration) + "s", onClose: playback.clearSelection) {
+                        detail: current.isSkipped ? "skipped" : seconds(current.duration) + "s", onClose: playback.clearSelection) {
             Button { playback.selectAdjacentSegment(-1) } label: { Image(systemName: "chevron.left") }.help("Previous phase · [")
             Button { playback.selectAdjacentSegment(1) } label: { Image(systemName: "chevron.right") }.help("Next phase · ]")
             Button { confirmsDelete = true } label: { Image(systemName: "trash") }.help("Delete this and later phases")
         }
-        Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 4) {
-            edgeRow("Start", text: $startText, start: true)
-            edgeRow("End", text: $endText, start: false)
+        if current.isSkipped {
+            Text("Skipped at \(PlaybackModel.timestamp(current.start)). Its time moves with the boundary; delete it to mark the phase again.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else {
+            Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 4) {
+                edgeRow("Start", text: $startText, start: true)
+                edgeRow("End", text: $endText, start: false)
+            }
+            .controlSize(.small)
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            TextField("Note", text: $noteText, axis: .vertical)
+                .lineLimit(1...3).textFieldStyle(.roundedBorder)
+                .onSubmit(apply)
         }
-        .controlSize(.small)
-        if let error { Text(error).font(.caption).foregroundStyle(.red) }
-        TextField("Note", text: $noteText, axis: .vertical)
-            .lineLimit(1...3).textFieldStyle(.roundedBorder)
-            .onSubmit(apply)
         if PlaybackModel.hasCases(segment) {
             Divider()
             CasePicker(phaseID: segment.type.id, selection: current.caseSelection,
@@ -1275,6 +1320,7 @@ private struct PlayerView: NSViewRepresentable {
                 case (123, .shift): model.seek(by: -1)
                 case (124, .shift): model.seek(by: 1)
                 case (8, []): if !event.isARepeat { model.requestCaseSearch() }     // C
+                case (1, []): if !event.isARepeat { model.skipPendingPhase() }      // S
                 case (37, []): if !event.isARepeat { model.toggleLoop() }           // L
                 case (33, []): model.selectAdjacentSegment(-1)                      // [
                 case (30, []): model.selectAdjacentSegment(1)                       // ]

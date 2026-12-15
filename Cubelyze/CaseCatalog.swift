@@ -78,6 +78,9 @@ enum CaseCatalog {
             }
             // Conventionally named cases (OCLL, PLL letters) come before locally numbered patterns.
             if (left.group == "Skip") != (right.group == "Skip") { return left.group == "Skip" }
+            if left.family.hasPrefix("oll"),
+               let leftOLL = LastLayerNames.oll[String(left.state.key.dropFirst())],
+               let rightOLL = LastLayerNames.oll[String(right.state.key.dropFirst())] { return leftOLL < rightOLL }
             let leftLocal = left.name.contains(" pattern "), rightLocal = right.name.contains(" pattern ")
             if leftLocal != rightLocal { return rightLocal }
             return left.name.localizedStandardCompare(right.name) == .orderedAscending
@@ -124,9 +127,12 @@ enum CaseCatalog {
                 (e[0] == e[2] ? "Line" : "L shape")
             let local = "OLL pattern \(ollNumber)"
             let ocll = LastLayerNames.ocll[String(state.key.dropFirst())]
-            let name = solved ? "OLL skip" : ocll.map { $0.name } ?? local
-            add("oll", name, solved ? "Skip" : group, state, .orientation,
-                aliases: ocll.map { [local, "OLL \($0.number)", "OCLL"] } ?? [])
+            let numbered = LastLayerNames.oll[String(state.key.dropFirst())].map { "OLL \($0)" }
+            let name = solved ? "OLL skip" : ocll?.name ?? numbered ?? local
+            // Earlier local pattern labels stay searchable; saved IDs never change.
+            var aliases = solved ? [] : [local]
+            if ocll != nil, let numbered { aliases += [numbered, "OCLL"] }
+            add("oll", name, solved ? "Skip" : group, state, .orientation, aliases: aliases)
             if orientedEdges == 4 {
                 if !solved { cornerNumber += 1 }
                 add("oll.corners", solved ? "Corners oriented" : ocll?.name ?? "Corner pattern \(cornerNumber)",
@@ -208,6 +214,24 @@ enum LastLayerNames {
     static let ocll: [String: (name: String, number: Int)] = [
         "1212-0000": ("H", 21), "1122-0000": ("Pi", 22), "0021-0000": ("U", 23), "0012-0000": ("T", 24),
         "0102-0000": ("L", 25), "0111-0000": ("Anti-Sune", 26), "0222-0000": ("Sune", 27),
+    ]
+    /// Standard OLL numbers 1–57, derived and cross-checked by scripts/generate-ll-names.py.
+    static let oll: [String: Int] = [
+        "1212-1111": 1, "1122-1111": 2, "0222-1111": 3, "0111-1111": 4,
+        "0222-0110": 5, "0111-0110": 6, "0222-0011": 7, "0111-1100": 8,
+        "0111-1001": 9, "0222-1001": 10, "0222-1100": 11, "0111-0011": 12,
+        "0222-0101": 13, "0111-1010": 14, "0222-1010": 15, "0111-0101": 16,
+        "0102-1111": 17, "0021-1111": 18, "0012-1111": 19, "0000-1111": 20,
+        "1212-0000": 21, "1122-0000": 22, "0021-0000": 23, "0012-0000": 24,
+        "0102-0000": 25, "0111-0000": 26, "0222-0000": 27, "0000-0011": 28,
+        "0012-1100": 29, "0012-1001": 30, "0012-0110": 31, "0012-0011": 32,
+        "0012-0101": 33, "0012-1010": 34, "0102-0110": 35, "0102-0011": 36,
+        "0102-1001": 37, "0102-1100": 38, "0102-0101": 39, "0102-1010": 40,
+        "0021-1001": 41, "0021-1100": 42, "0021-0110": 43, "0021-0011": 44,
+        "0021-0101": 45, "0021-1010": 46, "1122-1100": 47, "1122-0110": 48,
+        "1122-0011": 49, "1122-1001": 50, "1122-1010": 51, "1122-0101": 52,
+        "1212-0110": 53, "1212-0011": 54, "1212-0101": 55, "1212-1010": 56,
+        "0000-0101": 57,
     ]
     static func pllGroup(_ name: String) -> String {
         switch name {

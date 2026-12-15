@@ -52,12 +52,18 @@ final class PlaybackModel: ObservableObject {
     private var lastTimelineEditSeek: TimeInterval = 0
     private let analysisStore = AnalysisStore()
     private let trimStore = VideoTrimStore()
-    private var undoableTrims: [UUID: (original: Solve, receipt: PendingTrimReceipt)] = [:]
 
     func videoExists(for solve: Solve) -> Bool { analysisStore.videoExists(for: solve) }
     var selectedSolve: Solve? { solves.first { $0.id == selectedSolveID } }
     var phaseTemplate: SolveMethodTemplate { selectedSolve?.phaseTemplate ?? .standard }
-    var canUndoTrim: Bool { selectedSolveID.flatMap { undoableTrims[$0] } != nil && !isTrimming }
+    /// Cheap enough for every render; the original's presence is checked when an action runs.
+    var canUndoTrim: Bool { !isTrimming && selectedSolve?.trimOrigin != nil }
+    private func originalURL(of solve: Solve) -> URL? {
+        solve.trimOrigin.map { analysisStore.resolveURL(path: $0.videoPath, bookmark: $0.videoBookmark) }
+    }
+    private func originalExists(_ solve: Solve) -> Bool {
+        originalURL(of: solve).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
     var trimRange: (start: Double, end: Double)? {
         guard !isTrimming, isReady, duration > 0, let solve = selectedSolve,
               solve.trimmedAt == nil, pendingSegment == nil,
@@ -65,7 +71,7 @@ final class PlaybackModel: ObservableObject {
               let first = segments.first, let last = segments.last,
               first.start >= 0, last.end <= duration + 0.05,
               first.start > 0.05 || duration - last.end > 0.05,
-              segments.allSatisfy({ $0.start.isFinite && $0.end.isFinite && $0.end > $0.start }),
+              segments.allSatisfy({ $0.start.isFinite && $0.end.isFinite && $0.end >= $0.start }),
               zip(segments, segments.dropFirst()).allSatisfy({ abs($0.end - $1.start) < 0.05 }),
               !solves.contains(where: {
                   $0.id != solve.id &&
@@ -165,12 +171,11 @@ final class PlaybackModel: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.saveNow()
-                self?.finalizePendingTrims()
             }
         }
         do { solves = try analysisStore.allSolves() }
         catch { errorMessage = "Could not load solve library: \(error.localizedDescription)" }
-        finalizePendingTrims()
+        trimStore.removeLegacyDeletionQueue()
     }
 
     deinit {
@@ -246,7 +251,8 @@ final class PlaybackModel: ObservableObject {
     }
 
     private func setVideo(_ url: URL, for id: UUID) {
-        guard !isTrimming, undoableTrims[id] == nil else {
+        guard !isTrimming else { return }
+        if let solve = solves.first(where: { $0.id == id }), originalExists(solve) {
             importMessage = "Undo the trim before relinking this video."
             return
         }
@@ -334,11 +340,15 @@ final class PlaybackModel: ObservableObject {
     }
 
     func removeSolve(_ solve: Solve) {
-        guard !isTrimming, solve.id != selectedSolveID, undoableTrims[solve.id] == nil else { return }
+        guard !isTrimming, solve.id != selectedSolveID else { return }
         do {
             try analysisStore.delete(solve)
             solves.removeAll { $0.id == solve.id }
-            importMessage = "Removed \(solve.displayName). Its video file was kept."
+            // The app-made trimmed copy belongs to the solve; the user's own video is kept.
+            if solve.trimmedAt != nil {
+                try? trimStore.discardTrimmedFile(at: URL(fileURLWithPath: solve.videoPath))
+            }
+            importMessage = "Removed \(solve.displayName). Your video file was kept."
         } catch { importMessage = "Could not remove \(solve.displayName): \(error.localizedDescription)" }
     }
 
@@ -351,7 +361,6 @@ final class PlaybackModel: ObservableObject {
         player.pause()
         defer { isTrimming = false }
         var exportedURL: URL?
-        var receiptSaved = false
         do {
             let before = try trimStore.fingerprint(for: source)
             let export = try await trimStore.export(source: source, start: range.start, end: range.end)
@@ -370,15 +379,17 @@ final class PlaybackModel: ObservableObject {
                 shifted.end = min(export.duration, segment.end - range.start)
                 return shifted
             }
+            var affected: [VideoAnnotation] = []
             updated.annotations = annotations.compactMap { annotation -> VideoAnnotation? in
                 let timing: AnnotationTiming
                 switch annotation.timing {
                 case .point(let time):
-                    guard time >= range.start, time <= range.end else { return nil }
+                    guard time >= range.start, time <= range.end else { affected.append(annotation); return nil }
                     timing = .point(min(export.duration, time - range.start))
                 case .interval(let start, let end):
                     let clippedStart = max(start, range.start)
                     let clippedEnd = min(end, range.end)
+                    if clippedStart != start || clippedEnd != end { affected.append(annotation) }
                     guard clippedEnd > clippedStart else { return nil }
                     let shiftedStart = max(0, clippedStart - range.start)
                     let shiftedEnd = min(export.duration, clippedEnd - range.start)
@@ -389,79 +400,113 @@ final class PlaybackModel: ObservableObject {
                 shifted.timing = timing
                 return shifted
             }
-            let receipt = PendingTrimReceipt(solveID: original.id, originalPath: source.path,
-                                             originalBookmark: original.videoBookmark,
-                                             originalSize: before.size,
-                                             originalModificationDate: before.modified,
-                                             originalFileNumber: before.fileNumber,
-                                             trimmedPath: export.url.path)
-            try trimStore.saveReceipt(receipt)
-            receiptSaved = true
+            if let pending = pendingAnnotation {
+                updated.pendingAnnotation = pending.start >= range.start && pending.start <= range.end
+                    ? PendingAnnotation(category: pending.category, start: pending.start - range.start) : nil
+            }
+            updated.trimOrigin = TrimOrigin(videoPath: source.path, videoBookmark: original.videoBookmark,
+                                            offset: range.start, annotations: affected)
             try analysisStore.save(updated)
-            undoableTrims[original.id] = (original, receipt)
             if let index = solves.firstIndex(where: { $0.id == original.id }) { solves[index] = updated }
             selectedSolveID = nil
             isTrimming = false
             openSolve(updated)
-            saveMessage = "Video trimmed. Undo is available until you quit the app."
+            saveMessage = "Video trimmed. The original is kept until you delete it."
         } catch {
-            if receiptSaved { try? trimStore.removeReceipt(for: original.id) }
             if let exportedURL { try? trimStore.discardTrimmedFile(at: exportedURL) }
             saveMessage = "Could not trim video: \(error.localizedDescription)"
         }
     }
 
+    /// Restores the original video, shifting everything edited since the trim back
+    /// into original-video time and bringing back annotations the trim removed.
     func undoTrim() {
-        guard let id = selectedSolveID, let undo = undoableTrims[id] else { return }
-        guard FileManager.default.fileExists(atPath: undo.receipt.originalPath) else {
+        guard canUndoTrim, let id = selectedSolveID else { return }
+        guard let solve = selectedSolve, originalExists(solve) else {
             saveMessage = "Could not undo trim: the original video is missing."
             return
         }
         saveTask?.cancel()
         saveNow()
+        guard let current = solves.first(where: { $0.id == id }), let origin = current.trimOrigin else { return }
+        let offset = origin.offset
+        var restored = current
+        restored.videoPath = origin.videoPath
+        restored.videoBookmark = origin.videoBookmark
+        restored.trimmedAt = nil
+        restored.trimOrigin = nil
+        restored.lastPosition = current.lastPosition.map { $0 + offset }
+        restored.segments = current.segments.map { segment in
+            var shifted = segment
+            shifted.start += offset
+            shifted.end += offset
+            return shifted
+        }
+        restored.annotations = current.annotations.map { annotation in
+            var shifted = annotation
+            switch annotation.timing {
+            case .point(let time): shifted.timing = .point(time + offset)
+            case .interval(let start, let end): shifted.timing = .interval(start: start + offset, end: end + offset)
+            }
+            return shifted
+        }
+        for original in origin.annotations {
+            if let index = restored.annotations.firstIndex(where: { $0.id == original.id }) {
+                restored.annotations[index].timing = original.timing
+            } else {
+                restored.annotations.append(original)
+            }
+        }
+        restored.pendingSegment = current.pendingSegment.map { PendingSegment(type: $0.type, start: $0.start + offset) }
+        restored.pendingAnnotation = current.pendingAnnotation.map {
+            PendingAnnotation(category: $0.category, start: $0.start + offset)
+        }
         do {
-            try analysisStore.save(undo.original)
-            try trimStore.removeReceipt(for: id)
-            if let index = solves.firstIndex(where: { $0.id == id }) { solves[index] = undo.original }
-            undoableTrims.removeValue(forKey: id)
+            try analysisStore.save(restored)
+            if let index = solves.firstIndex(where: { $0.id == id }) { solves[index] = restored }
             selectedSolveID = nil
-            openSolve(undo.original)
-            try trimStore.discardTrimmedFile(at: URL(fileURLWithPath: undo.receipt.trimmedPath))
+            openSolve(restored)
+            try? trimStore.discardTrimmedFile(at: URL(fileURLWithPath: current.videoPath))
             saveMessage = "Trim undone. The original video is active again."
         } catch { saveMessage = "Could not undo trim: \(error.localizedDescription)" }
     }
 
-    private func finalizePendingTrims() {
+    /// Moves the original of a trimmed solve to the Trash. After this, the trim is final.
+    func deleteTrimOriginal() {
+        guard canUndoTrim, let solve = selectedSolve, let url = originalURL(of: solve) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            finalizeTrim(of: solve.id, message: "The original video was already gone; the trim is now final.")
+            return
+        }
+        let path = url.standardizedFileURL.path
+        let shared = solves.contains { other in
+            other.id != solve.id && (
+                analysisStore.resolveVideoURL(for: other).standardizedFileURL.path == path ||
+                originalURL(of: other)?.standardizedFileURL.path == path)
+        }
+        guard !shared else {
+            saveMessage = "Another solve uses the original video, so it was kept."
+            return
+        }
+        saveTask?.cancel()
+        saveNow()
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
-            for receipt in try trimStore.receipts() {
-                guard let solve = solves.first(where: { $0.id == receipt.solveID }),
-                      solve.videoPath == receipt.trimmedPath, solve.trimmedAt != nil,
-                      FileManager.default.fileExists(atPath: receipt.trimmedPath),
-                      !solves.contains(where: {
-                          $0.id != receipt.solveID &&
-                          analysisStore.resolveVideoURL(for: $0).standardizedFileURL.path == receipt.originalPath
-                      })
-                else { continue }
-                var stale = false
-                let originalURL = receipt.originalBookmark.flatMap {
-                    try? URL(resolvingBookmarkData: $0, options: .withSecurityScope,
-                             relativeTo: nil, bookmarkDataIsStale: &stale)
-                } ?? URL(fileURLWithPath: receipt.originalPath)
-                guard originalURL.standardizedFileURL.path == receipt.originalPath else { continue }
-                guard FileManager.default.fileExists(atPath: receipt.originalPath) else {
-                    try trimStore.removeReceipt(for: receipt.solveID)
-                    continue
-                }
-                let current = try trimStore.fingerprint(for: originalURL)
-                guard current.size == receipt.originalSize,
-                      current.modified == receipt.originalModificationDate,
-                      current.fileNumber == receipt.originalFileNumber else { continue }
-                let accessed = originalURL.startAccessingSecurityScopedResource()
-                defer { if accessed { originalURL.stopAccessingSecurityScopedResource() } }
-                try FileManager.default.removeItem(at: originalURL)
-                try trimStore.removeReceipt(for: receipt.solveID)
-            }
-        } catch { saveMessage = "Could not finish trim cleanup: \(error.localizedDescription)" }
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            finalizeTrim(of: solve.id, message: "Original video moved to the Trash.")
+        } catch { saveMessage = "Could not delete the original: \(error.localizedDescription)" }
+    }
+
+    private func finalizeTrim(of id: UUID, message: String) {
+        guard let index = solves.firstIndex(where: { $0.id == id }) else { return }
+        var updated = solves[index]
+        updated.trimOrigin = nil
+        do {
+            try analysisStore.save(updated)
+            solves[index] = updated
+            saveMessage = message
+        } catch { saveMessage = "Could not save analysis: \(error.localizedDescription)" }
     }
 
     func togglePlayback() {
@@ -623,6 +668,24 @@ final class PlaybackModel: ObservableObject {
         scheduleSave()
     }
 
+    /// Records the pending phase as skipped (zero length, tagged with the family's skip case)
+    /// and starts the next phase at the same moment.
+    func skipPendingPhase() {
+        guard let pending = pendingSegment else {
+            segmentMessage = "Start a phase before skipping one."
+            return
+        }
+        recordUndo("Skip Phase")
+        let skip = CaseCatalog.cases(for: pending.type.id).first { $0.group == "Skip" }
+        segments.append(SolveSegment(type: pending.type, start: pending.start, end: pending.start, caseLabel: "",
+                                     caseSelection: skip.map { SolveCaseSelection(caseID: $0.id) }))
+        let next = phaseTemplate.nextPhase(after: pending.type)
+        pendingSegment = next.map { PendingSegment(type: $0, start: pending.start) }
+        if next == nil { clearSelection(); player.pause() }
+        segmentMessage = nil
+        scheduleSave()
+    }
+
     func cancelPendingSegment() {
         pendingSegment = nil
         segmentMessage = nil
@@ -642,24 +705,45 @@ final class PlaybackModel: ObservableObject {
         scheduleSave()
     }
 
+    /// The boundary that starts `segments[index]` (or ends the last segment when
+    /// `index == segments.count`). Skipped phases on it move with it and stay zero-length.
+    private func boundaryGroup(at index: Int) -> (left: Int?, right: Int?, skipped: Range<Int>) {
+        var low = index, high = index
+        while low > 0, segments[low - 1].isSkipped { low -= 1 }
+        while high < segments.count, segments[high].isSkipped { high += 1 }
+        return (low > 0 ? low - 1 : nil, high < segments.count ? high : nil, low..<high)
+    }
+
+    private func boundaryRange(at index: Int) -> ClosedRange<Double> {
+        let group = boundaryGroup(at: index)
+        let lower = group.left.map { segments[$0].start + 0.001 } ?? 0
+        let upper = group.right.map { segments[$0].end - 0.001 } ?? duration
+        return lower...max(lower, upper)
+    }
+
+    private func setBoundary(at index: Int, to time: Double) {
+        let group = boundaryGroup(at: index)
+        if let left = group.left { segments[left].end = time }
+        for skipped in group.skipped { segments[skipped].start = time; segments[skipped].end = time }
+        if let right = group.right { segments[right].start = time }
+        else if let pending = pendingSegment { pendingSegment = PendingSegment(type: pending.type, start: time) }
+    }
+
+    /// Allowed times for the boundary before a phase, for drag clamping.
+    func sharedBoundaryRange(before rightID: UUID) -> ClosedRange<Double>? {
+        segments.firstIndex(where: { $0.id == rightID }).map(boundaryRange(at:))
+    }
+
     func updateSegment(_ segment: SolveSegment, start: Double, end: Double, caseLabel: String) -> Bool {
-        guard start.isFinite, end.isFinite, start >= 0, end > start,
-              end <= duration, let index = segments.firstIndex(where: { $0.id == segment.id }) else {
+        guard start.isFinite, end.isFinite, end > start, end <= duration,
+              let index = segments.firstIndex(where: { $0.id == segment.id }), !segments[index].isSkipped,
+              boundaryRange(at: index).lowerBound <= start,
+              end <= boundaryRange(at: index + 1).upperBound else {
             return false
         }
-        guard index == 0 || start > segments[index - 1].start else { return false }
-        guard index + 1 == segments.count || end < segments[index + 1].end else { return false }
         recordUndo("Edit Phase")
-        if index > 0 {
-            segments[index - 1].end = start
-        }
-        if index + 1 < segments.count {
-            segments[index + 1].start = end
-        } else if let pending = pendingSegment {
-            pendingSegment = PendingSegment(type: pending.type, start: end)
-        }
-        segments[index].start = start
-        segments[index].end = end
+        setBoundary(at: index, to: start)
+        setBoundary(at: index + 1, to: end)
         segments[index].caseLabel = caseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         scheduleSave()
         return true
@@ -669,13 +753,11 @@ final class PlaybackModel: ObservableObject {
     func moveSharedBoundary(before rightID: UUID, to time: Double, commit: Bool) -> Bool {
         guard time.isFinite,
               let index = segments.firstIndex(where: { $0.id == rightID }), index > 0,
-              time >= segments[index - 1].start + 0.001,
-              time <= segments[index].end - 0.001 else { return false }
+              boundaryRange(at: index).contains(time) else { return false }
         if !timelineUndoRecorded { recordUndo("Move Boundary"); timelineUndoRecorded = true }
         if commit { timelineUndoRecorded = false }
         if !commit { saveTask?.cancel() }
-        segments[index - 1].end = time
-        segments[index].start = time
+        setBoundary(at: index, to: time)
         if commit { scheduleSave() }
         return true
     }

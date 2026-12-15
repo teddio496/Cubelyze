@@ -29,12 +29,16 @@ struct AnalysisStore {
     }
 
     func resolveVideoURL(for solve: Solve) -> URL {
+        resolveURL(path: solve.videoPath, bookmark: solve.videoBookmark)
+    }
+
+    func resolveURL(path: String, bookmark: Data?) -> URL {
         var stale = false
-        let bookmarked = solve.videoBookmark.flatMap {
+        let bookmarked = bookmark.flatMap {
             try? URL(resolvingBookmarkData: $0, options: .withSecurityScope,
                     relativeTo: nil, bookmarkDataIsStale: &stale)
         }
-        return bookmarked ?? URL(fileURLWithPath: solve.videoPath)
+        return bookmarked ?? URL(fileURLWithPath: path)
     }
 
     func videoExists(for solve: Solve) -> Bool {

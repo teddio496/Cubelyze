@@ -50,6 +50,22 @@ struct CaseCatalogChecks {
         precondition(Set(LastLayerNames.pll.values).count == 21)
         for key in LastLayerNames.pll.keys { precondition(CaseCatalog.find("cfop.pll.v1.p" + key) != nil) }
         for key in LastLayerNames.ocll.keys { precondition(CaseCatalog.find("cfop.oll.v1.o" + key) != nil) }
+        // Standard OLL numbers: all 57, one per catalog case, OCLL numbers consistent.
+        precondition(LastLayerNames.oll.count == 57 && Set(LastLayerNames.oll.values) == Set(1...57))
+        for (key, number) in LastLayerNames.oll {
+            precondition(CaseCatalog.find("cfop.oll.v1.o" + key) != nil, "OLL \(number) key exists")
+        }
+        for (key, value) in LastLayerNames.ocll { precondition(LastLayerNames.oll[key] == value.number) }
+        let ollCases = CaseCatalog.cases(for: "oll")
+        precondition(ollCases.first?.name == "OLL skip")
+        precondition(ollCases.dropFirst().map { LastLayerNames.oll[String($0.state.key.dropFirst())] } == (1...57).map { $0 },
+                     "OLL cases sort by standard number")
+        precondition(!ollCases.contains { $0.name.contains(" pattern ") })
+        // Independent spot checks: F R U R' U' F' (OLL 45), R U R' U' R' F R F' (OLL 33), dot OLL 1.
+        precondition(CaseCatalog.find("cfop.oll.v1.o0021-0101")?.name == "OLL 45")
+        precondition(CaseCatalog.find("cfop.oll.v1.o0012-0101")?.name == "OLL 33")
+        precondition(CaseCatalog.find("cfop.oll.v1.o1212-1111")?.name == "OLL 1")
+        precondition(CaseCatalog.find("cfop.oll.v1.o0222-0000")?.aliases.contains("OLL 27") == true)
         precondition(!CaseCatalog.cases(for: "oll.2").contains { $0.name.hasPrefix("Corner pattern") },
                      "All seven corner-orientation cases are named")
         precondition(CaseCatalog.find("cfop.f2l.v1.c4t0e4f0")?.name == "Pair solved")
@@ -92,6 +108,24 @@ struct CaseCatalogChecks {
         segment.caseSelection = nil
         restored = try decoder.decode(SolveSegment.self, from: encoder.encode(segment))
         precondition(restored.caseSelection == nil)
+
+        // Skipped phases are zero-length segments.
+        segment.end = segment.start
+        precondition(segment.isSkipped)
+        restored = try decoder.decode(SolveSegment.self, from: encoder.encode(segment))
+        precondition(restored.isSkipped)
+
+        // Trim origins persist (Undo Trim survives relaunch); solves saved before them still decode.
+        var solve = Solve(videoPath: "/tmp/a-trimmed-x.mov", videoBookmark: nil, recordedAt: Date(), trimmedAt: Date())
+        let pause = VideoAnnotation(timing: .interval(start: 0.5, end: 2), category: .pause)
+        solve.trimOrigin = TrimOrigin(videoPath: "/tmp/a.mov", videoBookmark: nil, offset: 1.25, annotations: [pause])
+        let decodedSolve = try decoder.decode(Solve.self, from: encoder.encode(solve))
+        precondition(decodedSolve.trimOrigin?.offset == 1.25 && decodedSolve.trimOrigin?.videoPath == "/tmp/a.mov")
+        precondition(decodedSolve.trimOrigin?.annotations.first?.id == pause.id)
+        var json = try JSONSerialization.jsonObject(with: encoder.encode(solve)) as! [String: Any]
+        json.removeValue(forKey: "trimOrigin")
+        let legacySolve = try decoder.decode(Solve.self, from: JSONSerialization.data(withJSONObject: json))
+        precondition(legacySolve.trimOrigin == nil && legacySolve.trimmedAt != nil)
         print("Case catalog and persistence checks passed")
     }
 }
