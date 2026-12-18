@@ -1,45 +1,48 @@
-# Contributing to Cubelyze
+# Contributing
 
-Contributions are welcome through focused issues and pull requests.
+Thanks for helping. Small, focused pull requests get merged fastest.
 
-## Development setup
+## Set up
 
-Cubelyze requires macOS 14 or later and either Xcode or the standalone Xcode
-Command Line Tools. There are no third-party dependencies.
+Needs macOS 14+ and the Xcode Command Line Tools. No other dependencies.
 
 ```sh
 git clone https://github.com/teddio496/Cubelyze.git
 cd Cubelyze
-sh scripts/build.sh
-open build/Cubelyze.app
+sh scripts/build.sh && open build/Cubelyze.app
 ```
 
-For interactive development, open `Cubelyze.xcodeproj` in Xcode and run the
-Cubelyze scheme on My Mac.
+Xcode works too: open `Cubelyze.xcodeproj` and run the Cubelyze scheme. If you
+add a Swift file, add it to the Xcode project as well; `scripts/build.sh` picks
+it up on its own.
 
-## Pull requests
+## Rules
 
-- Keep changes focused and explain the user-facing reason for them.
-- Build with `sh scripts/build.sh` before submitting.
-- Run `sh scripts/test-phase-templates.sh` for phase progression and persistence
-  compatibility changes, and `sh scripts/test-issue-tags.sh` for annotation tags.
-  Run `sh scripts/test-recording.sh` (and, with working video playback,
-  `sh scripts/test-recording-playback.sh`) for recording splitting changes.
-  Manually exercise affected video-review workflows.
-- For case catalog or visual case-tagging changes, run
-  `sh scripts/test-case-catalog.sh` and follow the physical-cube and UI review
-  checklist in [the catalog guide](docs/case-catalog.md). Regenerate last-layer
-  names with `python3 scripts/generate-ll-names.py`.
-- Update the README when controls, requirements, storage, or limitations change.
-- Do not commit videos, personal analysis data, build products, or signing keys.
+1. One change per pull request. Say what the user sees and why.
+2. `sh scripts/build.sh` must pass.
+3. Run the checks for the area you touched (table below).
+4. UI changes: try them in the app and attach a before/after screenshot.
+5. Update the [README](README.md) or [guide](docs/guide.md) if controls,
+   requirements or limitations change.
+6. Never commit videos, your own solve data, build products or keys.
 
-By contributing, you agree that your contribution is licensed under the MIT
-License included in this repository.
+| You changed | Run |
+| --- | --- |
+| Cube model, case recognition, reconstruction | `sh scripts/test-cube-model.sh` |
+| Case catalog or case diagrams | `sh scripts/test-case-catalog.sh`, plus the checklist in [docs/case-catalog.md](docs/case-catalog.md) |
+| Phases, methods, saved files | `sh scripts/test-phase-templates.sh` |
+| Event tags | `sh scripts/test-issue-tags.sh` |
+| Splitting recordings | `sh scripts/test-recording.sh` and `sh scripts/test-recording-playback.sh` |
 
-## Maintainer releases
+Not sure where to start? Pick an open issue, or open one describing what you
+want to change before writing a lot of code.
 
-The primary artifact is an ad-hoc signed DMG with an Applications shortcut. A ZIP is also published for users who prefer it. Both are free to produce and host on GitHub Releases, but macOS will show a Gatekeeper warning because they are not Apple notarized. A PKG adds an installer and uninstall burden without benefit for this self-contained app. Developer ID signing and notarization can be added later if a paid Apple Developer Program membership or eligible fee waiver becomes available.
+By contributing, you agree your work is licensed under the [MIT License](LICENSE).
 
-No Apple account or GitHub Actions secrets are required for this release workflow.
+## Releases (maintainers)
 
-Run the **Release** workflow manually with a test version to check packaging without publishing a GitHub Release. Inspect the uploaded artifact and install its DMG on a separate Mac if possible. To publish, push a unique `vMAJOR.MINOR.PATCH` tag (for example `v0.1.0`). The workflow derives `MARKETING_VERSION` and artifact names from the tag, and uses the GitHub run number for `CURRENT_PROJECT_VERSION`. Do not reuse or move a published tag. Confirm the GitHub Release assets and install the DMG after the run. Packaging requires Xcode on a macOS GitHub runner; it cannot be fully verified with Command Line Tools alone.
+Push a `vMAJOR.MINOR.PATCH` tag. The **Release** workflow builds an ad-hoc
+signed DMG and ZIP and attaches them to a GitHub Release. They are not
+notarized, so macOS warns on first launch. Run the workflow manually with a
+test version to check packaging without publishing. Never reuse or move a
+published tag.

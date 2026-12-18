@@ -1,6 +1,6 @@
 # README media
 
-Everything here shows synthetic data. No person or real recording is involved.
+Everything here shows synthetic data, except `replay.gif` / `replay.mp4`: a real solve by the maintainer, screen-recorded in the app and played at 2×.
 
 - `render-cube.swift` draws a 3D cube turning layer by layer. Its output goes to ffmpeg.
 - `make-demo.py` writes each solve forward as cross, four F2L pairs, OLL and PLL. Each video starts from the inverse of that solution, so every phase really happens on screen.
@@ -28,3 +28,4 @@ Capture rules:
 | `cases.png` | Cases tab |
 | `split.png` | `practice-session`, with a third solve's start marked |
 | `demo.mp4` | `solve-0417`, marked live, then tagged |
+| `replay.gif`, `replay.mp4` | A real solve beside its 3D reconstruction, 2× speed |
