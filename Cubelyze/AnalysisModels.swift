@@ -205,6 +205,10 @@ struct Solve: Identifiable, Codable {
     var pendingSegment: PendingSegment?
     var pendingAnnotation: PendingAnnotation?
     var annotations: [VideoAnnotation]
+    /// Move-level reconstruction (Astra or imported), in the same solve-local time as segments.
+    var reconstruction: CubeReconstruction?
+    /// The square of the footage that frames the cube, for side-by-side review and model frames.
+    var cubeFrame: CubeRegion?
 
     init(id: UUID = UUID(), videoPath: String, videoBookmark: Data?,
          recordedAt: Date, importedAt: Date = Date(), scramble: String? = nil,

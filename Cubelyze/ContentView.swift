@@ -23,7 +23,7 @@ struct ContentView: View {
 
 // MARK: - Shared bits
 
-private extension SolveSegmentType {
+extension SolveSegmentType {
     /// Short label for dense timeline blocks: "Cross", "F2L 1", "OLL 2", "PLL".
     var shortTitle: String {
         switch id {
@@ -139,18 +139,28 @@ private struct SolveLibrary: View {
                 Picker("View", selection: $mode) {
                     Text("Solves").tag("Solves")
                     Text("Cases").tag("Cases")
+                    Text("Stats").tag("Stats")
                     Text("Recordings").tag("Recordings")
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
                     .help("Solves, per-case statistics, or long recordings split into solves")
-                TextField(mode == "Cases" ? "Search cases" : mode == "Recordings" ? "Search recordings" : "Search name, scramble, method", text: $query)
-                    .textFieldStyle(.roundedBorder).frame(minWidth: 160, maxWidth: 280)
+                if mode != "Stats" { TextField(mode == "Cases" ? "Search cases" : mode == "Recordings" ? "Search recordings" : "Search name, scramble, method", text: $query)
+                    .textFieldStyle(.roundedBorder).frame(minWidth: 110, maxWidth: 280) }
                 if mode == "Solves" {
-                    Picker("Status", selection: $filter) {
-                        ForEach(filters, id: \.self) { Text($0).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    // Segmented when there is room, a pop-up menu in narrow windows.
+                    ViewThatFits(in: .horizontal) {
+                        Picker("Status", selection: $filter) {
+                            ForEach(filters, id: \.self) { Text($0).tag($0) }
+                        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                        Picker("Status", selection: $filter) {
+                            ForEach(filters, id: \.self) { Text($0).tag($0) }
+                        }.labelsHidden().fixedSize()
+                    }
                 }
                 Spacer(minLength: 4)
-                Text(summary).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                ViewThatFits(in: .horizontal) {
+                    Text(summary).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).fixedSize()
+                    Color.clear.frame(width: 0, height: 0)
+                }
                 Button("Split Recording…", action: playback.chooseRecording).keyboardShortcut("o", modifiers: [.command, .shift])
                     .help("Cut one long practice video into solves without copying it (⇧⌘O)")
                 Button("Import…", action: playback.chooseVideo).keyboardShortcut("o")
@@ -165,6 +175,8 @@ private struct SolveLibrary: View {
             Divider()
             if mode == "Cases" {
                 CaseStatsView(playback: playback, query: query)
+            } else if mode == "Stats" {
+                StatsView(playback: playback)
             } else if mode == "Recordings" {
                 recordingList
             } else if filtered.isEmpty {
@@ -212,8 +224,13 @@ private struct SolveLibrary: View {
                 SolveThumbnail(playback: playback, solve: solve)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(solve.displayName).lineLimit(1)
-                    Text("\(solve.recordedAt.formatted(date: .omitted, time: .shortened)) · \(solve.phaseTemplate.title)")
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text("\(solve.recordedAt.formatted(date: .omitted, time: .shortened)) · \(solve.phaseTemplate.title)")
+                        if solve.reconstruction != nil {
+                            Image(systemName: "cube").help("Has a move-level reconstruction")
+                        }
+                    }
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .frame(width: 230, alignment: .leading)
                 PhaseSplitBar(segments: solve.segments, scale: longest)
@@ -303,84 +320,6 @@ private struct SolveLibrary: View {
     }
 }
 
-/// Per-case statistics across every tagged phase in the library.
-private struct CaseStatsView: View {
-    @ObservedObject var playback: PlaybackModel
-    let query: String
-    @State private var sortOrder = [KeyPathComparator(\Row.mean, order: .reverse)]
-    @State private var selection: Row.ID?
-
-    struct Occurrence { let solve: Solve; let segment: SolveSegment }
-    struct Row: Identifiable {
-        let id: String
-        let cubeCase: CubeCase
-        let occurrences: [Occurrence]
-        let pauses: Int
-        var family: String { Self.familyTitle[cubeCase.family] ?? cubeCase.family }
-        var name: String { cubeCase.name }
-        var count: Int { occurrences.count }
-        var mean: Double { occurrences.reduce(0) { $0 + $1.segment.duration } / Double(max(1, count)) }
-        var best: Double { occurrences.map(\.segment.duration).min() ?? 0 }
-        var worst: Double { occurrences.map(\.segment.duration).max() ?? 0 }
-        static let familyTitle = ["f2l": "F2L", "oll": "OLL", "pll": "PLL", "oll.edges": "EO",
-                                  "oll.corners": "CO", "pll.corners": "CP", "pll.edges": "EP"]
-    }
-
-    private var rows: [Row] {
-        var grouped: [String: [Occurrence]] = [:]
-        for solve in playback.librarySolves {
-            for segment in solve.segments {
-                guard let id = segment.caseSelection?.caseID, CaseCatalog.find(id) != nil else { continue }
-                grouped[id, default: []].append(Occurrence(solve: solve, segment: segment))
-            }
-        }
-        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return grouped.compactMap { id, occurrences -> Row? in
-            guard let cubeCase = CaseCatalog.find(id), cubeCase.matches(search) || (Row.familyTitle[cubeCase.family] ?? "").localizedStandardContains(search) else { return nil }
-            let pauses = occurrences.reduce(0) { total, item in
-                total + item.solve.annotations.filter {
-                    $0.category == .pause && $0.timing.start >= item.segment.start && $0.timing.start < item.segment.end
-                }.count
-            }
-            return Row(id: id, cubeCase: cubeCase, occurrences: occurrences, pauses: pauses)
-        }.sorted(using: sortOrder)
-    }
-
-    private func open(_ id: Row.ID?) {
-        guard let row = rows.first(where: { $0.id == id }),
-              let slowest = row.occurrences.max(by: { $0.segment.duration < $1.segment.duration }) else { return }
-        playback.openSolve(slowest.solve, focusing: slowest.segment.id)
-    }
-
-    var body: some View {
-        let rows = rows
-        if rows.isEmpty {
-            Text(query.isEmpty ? "No tagged cases yet. Select a phase in a solve and press C to tag its case." : "No matching cases")
-                .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                TableColumn("Case", value: \.name) { row in
-                    HStack(spacing: 6) {
-                        CaseThumbnail(cubeCase: row.cubeCase, slot: .frontRight).frame(width: 24, height: 24)
-                        Text(row.name)
-                    }
-                }.width(min: 140, ideal: 200)
-                TableColumn("Step", value: \.family) { Text($0.family).foregroundStyle(.secondary) }.width(48)
-                TableColumn("Count", value: \.count) { Text("\($0.count)").monospacedDigit() }.width(48)
-                TableColumn("Mean", value: \.mean) { Text(seconds($0.mean)).monospacedDigit() }.width(56)
-                TableColumn("Best", value: \.best) { Text(seconds($0.best)).monospacedDigit().foregroundStyle(.secondary) }.width(56)
-                TableColumn("Worst", value: \.worst) { Text(seconds($0.worst)).monospacedDigit().foregroundStyle(.secondary) }.width(56)
-                TableColumn("Pauses", value: \.pauses) { Text("\($0.pauses)").monospacedDigit() }.width(52)
-            }
-            .alternatingRowBackgrounds(.disabled)
-            .contextMenu(forSelectionType: Row.ID.self) { ids in
-                Button("Open Slowest") { open(ids.first) }
-            } primaryAction: { ids in open(ids.first) }
-            .help("Double-click a case to open its slowest occurrence")
-        }
-    }
-}
-
 struct SolveThumbnail: View {
     @ObservedObject var playback: PlaybackModel
     let solve: Solve
@@ -421,7 +360,7 @@ private struct ReviewScreen: View {
             Divider()
             HSplitView {
                 VStack(spacing: 0) {
-                    AnalysisVideoView(playback: playback)
+                    ReviewStage(playback: playback)
                         .frame(minHeight: 150, maxHeight: .infinity)
                         .overlay(alignment: .bottomLeading) {
                             StatusChip(message: playback.errorMessage ?? playback.saveMessage
@@ -481,6 +420,8 @@ private struct ReviewScreen: View {
             }
             Spacer(minLength: 4)
             StatusDot(color: saveState.0).help(saveState.1)
+            Toggle(isOn: $playback.showsCubeReplay) { Image(systemName: "cube") }
+                .toggleStyle(.button).help("Video + 3D replay side by side (V)")
             Toggle(isOn: $playback.showsAnalysisOverlay) { Image(systemName: "text.below.photo") }
                 .toggleStyle(.button).help("Video overlay (⌘⇧H)")
             Toggle(isOn: $showsInspector) { Image(systemName: "sidebar.right") }
@@ -558,6 +499,102 @@ struct AnalysisVideoView: View {
         .background(.black)
         .onHover { hovering = $0 }
         .onChange(of: playback.selectedSolveID) { _, _ in zoom = 1; pan = .zero }
+    }
+}
+
+/// The footage alone, or a square crop of it beside the 3D replay (V).
+private struct ReviewStage: View {
+    @ObservedObject var playback: PlaybackModel
+
+    var body: some View {
+        if playback.showsCubeReplay {
+            // Two halves that fill the stage: no letterboxing, the cube framing follows the shorter side.
+            VStack(spacing: 2) {
+                HStack(spacing: 2) {
+                    SquareVideoView(playback: playback).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    CubeReplayPane(playback: playback, runner: playback.runner).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                if let replay = playback.replay, !replay.steps.isEmpty {
+                    MoveStrip(playback: playback, timeline: replay)
+                }
+            }
+            .background(.black)
+        } else {
+            AnalysisVideoView(playback: playback)
+        }
+    }
+}
+
+/// A window onto the footage, framed on the cube (the square region fits the pane's shorter side). Drag to move it, pinch or ± to zoom;
+/// the framing is saved with the solve and also crops the frames sent for reconstruction.
+private struct SquareVideoView: View {
+    @ObservedObject var playback: PlaybackModel
+    @State private var dragOrigin: CubeRegion?
+    @State private var zoomOrigin: CubeRegion?
+    @State private var hovering = false
+
+    private static let full = CubeRegion(x: 0.5, y: 0.5, size: 1)
+    private var region: CubeRegion { playback.cubeFrame ?? Self.full }
+
+    private func clamped(_ value: CubeRegion) -> CubeRegion {
+        CubeRegion(x: min(1, max(0, value.x)), y: min(1, max(0, value.y)), size: min(1.5, max(0.12, value.size)))
+    }
+
+    private func zoom(by factor: Double) {
+        playback.setCubeFrame(clamped(CubeRegion(x: region.x, y: region.y, size: region.size / factor)), commit: true)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let pane = geometry.size
+            let height = min(pane.width, pane.height) / region.size
+            let width = height * playback.videoAspectRatio
+            ZStack(alignment: .topLeading) {
+                PlayerView(playback: playback)
+                    .frame(width: width, height: height)
+                    .offset(x: pane.width / 2 - region.x * width, y: pane.height / 2 - region.y * height)
+                    .allowsHitTesting(false)
+                if playback.showsAnalysisOverlay && playback.isReady {
+                    AnalysisOverlay(playback: playback).padding(8).allowsHitTesting(false)
+                }
+            }
+            .frame(width: pane.width, height: pane.height, alignment: .topLeading)
+            .clipped()
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2).onChanged { value in
+                let origin = dragOrigin ?? region
+                if dragOrigin == nil { dragOrigin = origin }
+                playback.setCubeFrame(clamped(CubeRegion(x: origin.x - value.translation.width / width,
+                                                         y: origin.y - value.translation.height / height,
+                                                         size: origin.size)), commit: false)
+            }.onEnded { _ in dragOrigin = nil; playback.setCubeFrame(region, commit: true) })
+            .simultaneousGesture(MagnifyGesture().onChanged { value in
+                let origin = zoomOrigin ?? region
+                if zoomOrigin == nil { zoomOrigin = origin }
+                playback.setCubeFrame(clamped(CubeRegion(x: origin.x, y: origin.y, size: origin.size / value.magnification)), commit: false)
+            }.onEnded { _ in zoomOrigin = nil; playback.setCubeFrame(region, commit: true) })
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                playback.setCubeFrame(playback.reconstruction?.cubeRegion, commit: true)
+            })
+            .simultaneousGesture(TapGesture().onEnded { NSApp.keyWindow?.makeFirstResponder(nil) })
+            .overlay(alignment: .bottomTrailing) {
+                if hovering {
+                    HStack(spacing: 6) {
+                        Button { zoom(by: 1 / 1.25) } label: { Image(systemName: "minus") }.help("Zoom out")
+                        Text("\(1 / region.size, specifier: "%.1f")×").monospacedDigit()
+                        Button { zoom(by: 1.25) } label: { Image(systemName: "plus") }.help("Zoom in on the cube")
+                        Button { playback.setCubeFrame(nil, commit: true) } label: { Image(systemName: "arrow.counterclockwise") }
+                            .help("Reset framing")
+                    }
+                    .buttonStyle(.borderless).controlSize(.small)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(.regularMaterial, in: Capsule()).padding(6)
+                }
+            }
+            .help("Drag to frame the cube · pinch or ± to zoom · double-click to use the detected framing")
+        }
+        .background(.black)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -718,6 +755,9 @@ private struct ReviewTimeline: View {
     private let rulerHeight: CGFloat = 16
     private let phaseHeight: CGFloat = 34
     private let eventHeight: CGFloat = 22
+    private let movesHeight: CGFloat = 12
+    private var showsMoves: Bool { !(playback.replay?.steps.isEmpty ?? true) }
+    private var lanesHeight: CGFloat { rulerHeight + phaseHeight + eventHeight + 4 + (showsMoves ? movesHeight + 2 : 0) }
     private var displayedPosition: Double { playback.scrubPosition ?? playback.position }
 
     private func x(_ time: Double, width: CGFloat) -> CGFloat {
@@ -740,11 +780,12 @@ private struct ReviewTimeline: View {
                     VStack(alignment: .leading, spacing: 2) {
                         ruler(width: width)
                         phaseLane(width: width)
+                        if showsMoves { movesLane(width: width) }
                         eventLane(width: width)
                     }
                     .overlay(alignment: .topLeading) {
                         Rectangle().fill(Color.primary)
-                            .frame(width: 1.5, height: rulerHeight + phaseHeight + eventHeight + 4)
+                            .frame(width: 1.5, height: lanesHeight)
                             .offset(x: min(width - 1.5, max(0, x(displayedPosition, width: width) - 0.75)))
                             .allowsHitTesting(false)
                     }
@@ -763,7 +804,7 @@ private struct ReviewTimeline: View {
                 }
             }
         }
-        .frame(height: rulerHeight + phaseHeight + eventHeight + 4 + 10)
+        .frame(height: lanesHeight + 10)
         .padding(.bottom, 2)
         .disabled(!playback.isReady || playback.duration <= 0)
         .accessibilityElement(children: .contain)
@@ -852,6 +893,39 @@ private struct ReviewTimeline: View {
             }
         }
         .frame(width: width, height: phaseHeight)
+    }
+
+    /// One tick per reconstructed move (rotations purple, inferred moves faint); unresolved spans in orange.
+    private func movesLane(width: CGFloat) -> some View {
+        let steps = playback.replay?.steps ?? []
+        let gaps = playback.reconstruction?.unresolved ?? []
+        return Canvas { context, size in
+            for gap in gaps {
+                let rect = CGRect(x: x(gap.start, width: width), y: 0,
+                                  width: max(1, x(gap.end, width: width) - x(gap.start, width: width)), height: size.height)
+                context.fill(Path(rect), with: .color(.orange.opacity(0.18)))
+            }
+            // Labels once a quarter second spans at least 16 points.
+            let labelled = width / CGFloat(max(0.001, playback.duration)) * 0.25 >= 16
+            for step in steps {
+                let left = x(step.start, width: width)
+                let rect = CGRect(x: left, y: 2, width: max(1.5, x(step.end, width: width) - left), height: size.height - 4)
+                let color: Color = step.move.isRotation ? .purple : step.inferred ? .secondary.opacity(0.5) : .primary.opacity(0.7)
+                context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color))
+                if labelled {
+                    context.draw(Text(step.move.notation).font(.system(size: 8)).foregroundStyle(.secondary),
+                                 at: CGPoint(x: left + 1, y: size.height / 2), anchor: .leading)
+                }
+            }
+        }
+        .frame(width: width, height: movesHeight)
+        .contentShape(Rectangle())
+        .onTapGesture { location in
+            guard playback.duration > 0 else { return }
+            let time = Double(location.x / width) * playback.duration
+            if let step = steps.min(by: { abs($0.start - time) < abs($1.start - time) }) { playback.seek(to: step.start) }
+        }
+        .help("Reconstructed moves · click to jump to a move · , and . step between moves")
     }
 
     private func eventLane(width: CGFloat) -> some View {
@@ -972,10 +1046,20 @@ private struct InspectorHeader<Trailing: View>: View {
 private struct SolveSummary: View {
     @ObservedObject var playback: PlaybackModel
     @Binding var requestedTemplate: SolveMethodTemplate?
+    @State private var showsSetup: Bool?
+    @State private var showsNotes = false
 
-    private var cases: (tagged: Int, total: Int) {
-        let taggable = playback.segments.filter(PlaybackModel.hasCases)
-        return (taggable.filter { $0.caseSelection != nil }.count, taggable.count)
+    private var unreviewed: Bool { playback.segments.isEmpty && playback.pendingSegment == nil }
+    private var untagged: [SolveSegment] {
+        playback.segments.filter { PlaybackModel.hasCases($0) && !$0.isSkipped && $0.caseSelection == nil }
+    }
+    /// Setup opens by itself only when it needs input: a new solve, or moves that need a scramble.
+    private var setupNeeded: Bool {
+        if unreviewed { return true }
+        switch playback.replay?.status {
+        case .derived?, .mismatch?: return true
+        default: return false
+        }
     }
 
     var body: some View {
@@ -983,25 +1067,45 @@ private struct SolveSummary: View {
     }
 
     @ViewBuilder private var content: some View {
-        if playback.segments.isEmpty && playback.pendingSegment == nil {
-            Text("Play to the moment inspection ends, then press M to start \(playback.phaseTemplate.phases.first?.title ?? "the first phase"). Press M at each phase change, S if a phase was skipped. 1 Pause (press again to end) · 2 Rotation · 3 Regrip · 4 Other · C tag case · L loop.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        } else {
-            HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .firstTextBaseline) {
+            if unreviewed {
+                Text("Press M when inspection ends to mark each phase, or reconstruct the moves.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
                 Text(seconds(playback.analyzedDuration))
                     .font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
-                Spacer()
-                if cases.total > 0 {
-                    Text("\(cases.tagged)/\(cases.total) cases").font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                }
             }
-            PhaseSplitBar(segments: playback.segments, height: 5)
+            Spacer()
+            if let first = untagged.first {
+                Button("\(untagged.count) untagged") { playback.selectSegment(first) }
+                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
+                    .help("Tag the next phase's case (C)")
+            }
+            ReconstructionMenu(playback: playback)
+        }
+        if let replay = playback.replay, playback.reconstruction != nil, !playback.isReconstructingSelected {
+            let badge = replay.status.badge
+            HStack(spacing: 4) {
+                if let first = playback.segments.first, let last = playback.segments.last {
+                    let stats = MoveStats(timeline: replay, start: first.start, end: last.end)
+                    Text("\(stats.turns) turns · \(String(format: "%.2f", stats.tps)) TPS ·")
+                } else {
+                    Text("\(replay.turnCount) turns ·")
+                }
+                StatusDot(color: badge.color)
+                Text(badge.text)
+            }
+            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            .help(badge.help)
+        }
+        ReconstructionStatus(playback: playback, runner: playback.runner)
+        if !unreviewed {
             VStack(spacing: 0) {
                 ForEach(playback.segments) { segment in phaseRow(segment) }
                 if let pending = playback.pendingSegment {
                     HStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 1).fill(pending.type.color.opacity(0.5)).frame(width: 3, height: 12)
-                        Text(pending.type.title).italic()
+                        Text(pending.type.shortTitle).italic()
                         Spacer()
                         Text("running").foregroundStyle(.secondary)
                     }
@@ -1012,53 +1116,66 @@ private struct SolveSummary: View {
         if !playback.annotations.isEmpty || playback.pendingAnnotation != nil {
             eventSummary
         }
-        Divider()
-        Picker("Method", selection: Binding(
-            get: { playback.phaseTemplate.id },
-            set: { id in
-                guard let template = SolveMethodTemplate.presets.first(where: { $0.id == id }),
-                      template != playback.phaseTemplate else { return }
-                if playback.segments.isEmpty && playback.pendingSegment == nil {
-                    playback.updateMethodTemplate(template)
-                } else {
-                    requestedTemplate = template
-                }
-            }
+        DisclosureGroup("Method & scramble", isExpanded: Binding(
+            get: { showsSetup ?? setupNeeded }, set: { showsSetup = $0 }
         )) {
-            ForEach(SolveMethodTemplate.presets) { template in Text(template.title).tag(template.id) }
-            if !SolveMethodTemplate.presets.contains(where: { $0.id == playback.phaseTemplate.id }) {
-                Text(playback.phaseTemplate.title).tag(playback.phaseTemplate.id)
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Method", selection: Binding(
+                    get: { playback.phaseTemplate.id },
+                    set: { id in
+                        guard let template = SolveMethodTemplate.presets.first(where: { $0.id == id }),
+                              template != playback.phaseTemplate else { return }
+                        if unreviewed {
+                            playback.updateMethodTemplate(template)
+                        } else {
+                            requestedTemplate = template
+                        }
+                    }
+                )) {
+                    ForEach(SolveMethodTemplate.presets) { template in Text(template.title).tag(template.id) }
+                    if !SolveMethodTemplate.presets.contains(where: { $0.id == playback.phaseTemplate.id }) {
+                        Text(playback.phaseTemplate.title).tag(playback.phaseTemplate.id)
+                    }
+                }
+                .labelsHidden()
+                .help(playback.phaseTemplate.phases.map(\.title).joined(separator: " → "))
+                TextField("Scramble", text: Binding(
+                    get: { playback.selectedSolve?.scramble ?? "" },
+                    set: playback.updateScramble
+                ), axis: .vertical)
+                .lineLimit(1...3)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.callout, design: .monospaced))
             }
+            .padding(.top, 4)
         }
-        .labelsHidden()
-        .help(playback.phaseTemplate.phases.map(\.title).joined(separator: " → "))
-        TextField("Scramble", text: Binding(
-            get: { playback.selectedSolve?.scramble ?? "" },
-            set: playback.updateScramble
-        ), axis: .vertical)
-        .lineLimit(1...3)
-        .textFieldStyle(.roundedBorder)
-        .font(.system(.callout, design: .monospaced))
+        .font(.callout)
+        if let notes = playback.reconstruction?.notes, !notes.isEmpty {
+            DisclosureGroup("Model notes", isExpanded: $showsNotes) {
+                Text(notes).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.top, 4)
+            }
+            .font(.callout)
+        }
     }
 
     private func phaseRow(_ segment: SolveSegment) -> some View {
-        let total = playback.analyzedDuration
         let caseName = segment.caseSelection.flatMap { CaseCatalog.find($0.caseID)?.shortName }
+        let turns = playback.replay.map { MoveStats(timeline: $0, start: segment.start, end: segment.end).turns }
         return Button { playback.selectSegment(segment) } label: {
             HStack(spacing: 6) {
                 RoundedRectangle(cornerRadius: 1).fill(segment.type.color).frame(width: 3, height: 12)
-                Text(segment.type.title).lineLimit(1)
-                if PlaybackModel.hasCases(segment) {
-                    Text(caseName ?? "no case")
-                        .font(.caption).foregroundStyle(caseName == nil ? .tertiary : .secondary).lineLimit(1)
+                Text(segment.type.shortTitle).lineLimit(1).frame(minWidth: 40, alignment: .leading)
+                if let caseName {
+                    Text(caseName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 2)
                 if segment.isSkipped {
                     Text("skipped").foregroundStyle(.secondary)
                 } else {
-                    if total > 0 {
-                        Text("\(Int((segment.duration / total * 100).rounded()))%")
-                            .font(.caption).foregroundStyle(.tertiary)
+                    if let turns, turns > 0 {
+                        Text("\(turns)t").font(.caption).monospacedDigit().foregroundStyle(.tertiary)
+                            .help("\(turns) turns")
                     }
                     Text(seconds(segment.duration)).monospacedDigit().frame(minWidth: 40, alignment: .trailing)
                 }
@@ -1068,6 +1185,7 @@ private struct SolveSummary: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(segment.type.title)
     }
 
     private var eventSummary: some View {
@@ -1075,19 +1193,15 @@ private struct SolveSummary: View {
             ForEach(AnnotationCategory.allCases, id: \.self) { category in
                 let events = playback.annotations.filter { $0.category == category }
                 if !events.isEmpty {
-                    Button {
-                        // Cycle through events of this category on repeated clicks.
-                        let current = events.firstIndex { $0.id == playback.selectedAnnotationID } ?? -1
-                        playback.selectAnnotation(events[(current + 1) % events.count])
-                    } label: {
+                    Button { playback.selectAnnotation(events[0]) } label: {
                         HStack(spacing: 3) {
                             StatusDot(color: category.color)
                             Text("\(events.count) \(category.title.lowercased())\(events.count == 1 || category == .other ? "" : "s")")
-                            if category == .pause { Text(seconds(playback.totalPauseTime)).foregroundStyle(.secondary) }
+                            if category == .pause { Text("· \(seconds(playback.totalPauseTime))s").foregroundStyle(.secondary) }
                         }
                     }
                     .buttonStyle(.plain)
-                    .help("Select \(category.title.lowercased()) events in turn")
+                    .help("Step through \(category.title.lowercased()) events with ‹ › in the event")
                 }
             }
         }
@@ -1103,6 +1217,7 @@ private struct PhaseInspector: View {
     @State private var noteText = ""
     @State private var error: String?
     @State private var confirmsDelete = false
+    @State private var showsTiming = false
 
     private var current: SolveSegment { playback.segments.first { $0.id == segment.id } ?? segment }
 
@@ -1125,18 +1240,10 @@ private struct PhaseInspector: View {
             Button { confirmsDelete = true } label: { Image(systemName: "trash") }.help("Delete this and later phases")
         }
         if current.isSkipped {
-            Text("Skipped at \(PlaybackModel.timestamp(current.start)). Its time moves with the boundary; delete it to mark the phase again.")
+            Text("Skipped at \(PlaybackModel.timestamp(current.start)). Delete it to time this phase.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
-            Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 4) {
-                edgeRow("Start", text: $startText, start: true)
-                edgeRow("End", text: $endText, start: false)
-            }
-            .controlSize(.small)
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
-            TextField("Note", text: $noteText, axis: .vertical)
-                .lineLimit(1...3).textFieldStyle(.roundedBorder)
-                .onSubmit(apply)
+            PhaseMoves(playback: playback, segment: current)
         }
         if PlaybackModel.hasCases(segment) {
             Divider()
@@ -1149,6 +1256,24 @@ private struct PhaseInspector: View {
                     playback.selectSegment(next)
                 }
             }
+        }
+        if !current.isSkipped {
+            TextField("Note", text: $noteText, axis: .vertical)
+                .lineLimit(1...3).textFieldStyle(.roundedBorder)
+                .onSubmit(apply)
+            DisclosureGroup(isExpanded: $showsTiming) {
+                Grid(alignment: .leading, horizontalSpacing: 4, verticalSpacing: 4) {
+                    edgeRow("Start", text: $startText, start: true)
+                    edgeRow("End", text: $endText, start: false)
+                }
+                .controlSize(.small).padding(.top, 4)
+            } label: {
+                Text("Timing  \(PlaybackModel.timestamp(current.start))–\(PlaybackModel.timestamp(current.end))")
+                    .monospacedDigit()
+            }
+            .font(.callout)
+            .help("Drag the phase edges on the timeline, or set them here")
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }
     }
 
@@ -1192,6 +1317,7 @@ private struct EventInspector: View {
     let annotation: VideoAnnotation
     @State private var edgeError: String?
     @State private var query = ""
+    @State private var showsTiming = false
     @FocusState private var searchFocused: Bool
 
     private var current: VideoAnnotation { playback.annotations.first { $0.id == annotation.id } ?? annotation }
@@ -1199,9 +1325,15 @@ private struct EventInspector: View {
         Binding(get: { current.note }, set: { playback.updateAnnotationNote(id: annotation.id, note: $0) })
     }
     private var detail: String {
-        let start = PlaybackModel.timestamp(current.timing.start)
-        guard let end = current.timing.end else { return start }
-        return "\(start) · \(seconds(end - current.timing.start))s"
+        let phase = playback.phaseForAnnotation(current).map { "\($0.shortTitle) · " } ?? ""
+        guard let end = current.timing.end else { return phase + PlaybackModel.timestamp(current.timing.start) }
+        return "\(phase)\(seconds(end - current.timing.start))s"
+    }
+    /// The previous or next event of the same kind, for stepping through pauses one by one.
+    private func neighbor(_ offset: Int) -> VideoAnnotation? {
+        let same = playback.annotations.filter { $0.category == annotation.category }
+        guard let index = same.firstIndex(where: { $0.id == annotation.id }), same.indices.contains(index + offset) else { return nil }
+        return same[index + offset]
     }
     private var suggestions: [IssueTag] {
         IssueTag.matching(query, event: annotation.category, phase: playback.phaseForAnnotation(annotation))
@@ -1215,15 +1347,11 @@ private struct EventInspector: View {
     @ViewBuilder private var content: some View {
         InspectorHeader(color: annotation.category.color, title: annotation.category.title,
                         detail: detail, onClose: playback.clearSelection) {
+            Button { neighbor(-1).map { playback.selectAnnotation($0) } } label: { Image(systemName: "chevron.left") }
+                .disabled(neighbor(-1) == nil).help("Previous \(annotation.category.title.lowercased())")
+            Button { neighbor(1).map { playback.selectAnnotation($0) } } label: { Image(systemName: "chevron.right") }
+                .disabled(neighbor(1) == nil).help("Next \(annotation.category.title.lowercased())")
             Button { playback.deleteAnnotation(annotation) } label: { Image(systemName: "trash") }.help("Delete event · ⌫")
-        }
-        if current.timing.end != nil {
-            HStack(spacing: 4) {
-                Button("Start ← playhead") { placeEdge(start: true) }
-                Button("End ← playhead") { placeEdge(start: false) }
-            }
-            .controlSize(.small).disabled(!playback.isReady)
-            if let edgeError { Text(edgeError).font(.caption).foregroundStyle(.red) }
         }
         TextField("Note", text: note, axis: .vertical)
             .lineLimit(1...4).textFieldStyle(.roundedBorder)
@@ -1237,7 +1365,7 @@ private struct EventInspector: View {
             }
             .onExitCommand { searchFocused = false }
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(suggestions.prefix(query.isEmpty ? 8 : 30).enumerated()), id: \.element.id) { index, tag in
+            ForEach(Array(suggestions.prefix(query.isEmpty ? (searchFocused ? 8 : 0) : 30).enumerated()), id: \.element.id) { index, tag in
                 Button { playback.toggleAnnotationTag(id: annotation.id, tagID: tag.id) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "plus").font(.caption2).foregroundStyle(.secondary)
@@ -1250,6 +1378,19 @@ private struct EventInspector: View {
                 .buttonStyle(.plain)
                 .help("\(tag.category)\(tag.description.isEmpty ? "" : " — \(tag.description)")")
             }
+        }
+        if let end = current.timing.end {
+            DisclosureGroup(isExpanded: $showsTiming) {
+                HStack(spacing: 4) {
+                    Button("Start ← playhead") { placeEdge(start: true) }
+                    Button("End ← playhead") { placeEdge(start: false) }
+                }
+                .controlSize(.small).disabled(!playback.isReady).padding(.top, 4)
+            } label: {
+                Text("Timing  \(PlaybackModel.timestamp(current.timing.start))–\(PlaybackModel.timestamp(end))").monospacedDigit()
+            }
+            .font(.callout)
+            if let edgeError { Text(edgeError).font(.caption).foregroundStyle(.red) }
         }
     }
 
@@ -1400,6 +1541,11 @@ struct PlayerView: NSViewRepresentable {
                 case (123, .shift): model.seek(by: -1)
                 case (124, .shift): model.seek(by: 1)
                 case (8, []): if !event.isARepeat { model.requestCaseSearch() }     // C
+                case (9, []): if !event.isARepeat { model.showsCubeReplay.toggle() } // V
+                case (43, []): model.seekMove(-1)                                   // ,
+                case (47, []): model.seekMove(1)                                    // .
+                case (27, []) where model.showsCubeReplay: model.zoomReplay(by: 1 / 1.25) // - zooms the 3D cube out
+                case (24, []) where model.showsCubeReplay: model.zoomReplay(by: 1.25)     // =
                 case (1, []): if !event.isARepeat { model.skipPendingPhase() }      // S
                 case (37, []): if !event.isARepeat { model.toggleLoop() }           // L
                 case (33, []): model.selectAdjacentSegment(-1)                      // [

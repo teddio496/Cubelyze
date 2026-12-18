@@ -36,6 +36,28 @@ final class PlaybackModel: ObservableObject {
         UserDefaults.standard.object(forKey: "ShowsAnalysisOverlay") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showsAnalysisOverlay, forKey: "ShowsAnalysisOverlay") }
     }
+    /// Reconstruction of the open solve and its replay; set together.
+    @Published private(set) var reconstruction: CubeReconstruction? {
+        didSet { replay = reconstruction.map(ReplayTimeline.init) }
+    }
+    @Published private(set) var replay: ReplayTimeline?
+    @Published private(set) var cubeFrame: CubeRegion?
+    @Published var showsCubeReplay: Bool =
+        UserDefaults.standard.object(forKey: "ShowsCubeReplay") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showsCubeReplay, forKey: "ShowsCubeReplay") }
+    }
+    /// 3D replay zoom, 0.3× to 3×.
+    @Published var replayZoom: Double = UserDefaults.standard.object(forKey: "ReplayZoom") as? Double ?? 1 {
+        didSet { UserDefaults.standard.set(replayZoom, forKey: "ReplayZoom") }
+    }
+    func zoomReplay(by factor: Double) { replayZoom = min(3, max(0.3, replayZoom * factor)) }
+    /// The phase that contains `time`, if any.
+    func segmentAt(_ time: Double) -> SolveSegment? {
+        segments.first { $0.start - 0.0005 <= time && time < $0.end - 0.0005 }
+    }
+    /// A face to show head-on in the 3D replay (U, F, R, L, B or D in the solver's grip); nil follows the video.
+    @Published var replayFace: Character?
+    let runner = ReconstructionRunner()
     /// Split mode: the selected solve range of the open recording.
     @Published var selectedExtractionID: UUID?
     @Published var extractionMessage: String?
@@ -146,7 +168,7 @@ final class PlaybackModel: ObservableObject {
         EditSnapshot(solveID: selectedSolveID, segments: segments, pendingSegment: pendingSegment,
                      annotations: annotations, pendingAnnotation: pendingAnnotation)
     }
-    private func recordUndo(_ name: String) {
+    func recordUndo(_ name: String) {
         registerUndo(editSnapshot, name: name)
     }
     private func registerUndo(_ snapshot: EditSnapshot, name: String) {
@@ -170,6 +192,7 @@ final class PlaybackModel: ObservableObject {
         guard let index = solves.firstIndex(where: { $0.id == selectedSolveID }) else { return }
         solves[index].scramble = value.isEmpty ? nil : value
         scheduleSave()
+        syncScrambleIntoReconstruction()
     }
 
     /// `maintenance: false` skips app-level cleanup, for tests with a temporary store.
@@ -330,6 +353,8 @@ final class PlaybackModel: ObservableObject {
         selectedSegmentID = nil
         pendingSegment = solve.pendingSegment
         segmentMessage = nil
+        reconstruction = solve.reconstruction
+        cubeFrame = solve.cubeFrame
         position = 0
         duration = 0
         videoAspectRatio = 16.0 / 9.0
@@ -431,6 +456,7 @@ final class PlaybackModel: ObservableObject {
                 shifted.end = min(export.duration, segment.end - range.start)
                 return shifted
             }
+            updated.reconstruction = original.reconstruction?.shifted(by: -range.start)
             var affected: [VideoAnnotation] = []
             updated.annotations = annotations.compactMap { annotation -> VideoAnnotation? in
                 let timing: AnnotationTiming
@@ -494,6 +520,7 @@ final class PlaybackModel: ObservableObject {
             shifted.end += offset
             return shifted
         }
+        restored.reconstruction = current.reconstruction?.shifted(by: offset)
         restored.annotations = current.annotations.map { annotation in
             var shifted = annotation
             switch annotation.timing {
@@ -961,7 +988,9 @@ final class PlaybackModel: ObservableObject {
         }
     }
 
-    private func scheduleSave() {
+    func cancelPendingSave() { saveTask?.cancel() }
+
+    func scheduleSave() {
         guard selectedSolveID != nil else { return }
         saveTask?.cancel()
         isSaving = true
@@ -972,7 +1001,7 @@ final class PlaybackModel: ObservableObject {
         }
     }
 
-    private func saveNow() {
+    func saveNow() {
         guard let id = selectedSolveID,
               let index = solves.firstIndex(where: { $0.id == id }) else { return }
         do {
@@ -1374,5 +1403,181 @@ final class PlaybackModel: ObservableObject {
             return String(format: "%d:%02d:%02d.%03d", value / 3600, value / 60 % 60, value % 60, milliseconds % 1000)
         }
         return String(format: "%d:%02d.%03d", value / 60, value % 60, milliseconds % 1000)
+    }
+}
+
+// MARK: - Reconstruction and 3D replay
+
+extension PlaybackModel {
+    /// Video time for the replay; reads the player directly while playing so the cube animates smoothly.
+    var liveTime: Double {
+        if isPlaying, scrubPosition == nil {
+            let time = player.currentTime().seconds
+            if time.isFinite { return time }
+        }
+        return overlayTime
+    }
+
+    var canReconstruct: Bool { isReady && !runner.isRunning && selectedSolve != nil && player.currentItem != nil }
+    var isReconstructingSelected: Bool { runner.isRunning && runner.solveID == selectedSolveID }
+
+    /// Phases, cases and events the reconstruction implies for the current method.
+    var reconstructionAnalysis: ReconstructionAnalysis? {
+        guard let reconstruction, let replay else { return nil }
+        return ReconstructionAnalysis(reconstruction, timeline: replay, template: phaseTemplate)
+    }
+
+    /// True when applying would change phase timings or cases.
+    var reconstructionDiffersFromPhases: Bool {
+        guard let analysis = reconstructionAnalysis, !analysis.segments.isEmpty else { return false }
+        guard analysis.segments.count == segments.count else { return true }
+        return zip(analysis.segments, segments).contains { a, b in
+            a.type.id != b.type.id || abs(a.start - b.start) > 0.02 || abs(a.end - b.end) > 0.02 || a.caseSelection != b.caseSelection
+        }
+    }
+
+    func reconstruct() {
+        guard canReconstruct, let solve = selectedSolve, let asset = player.currentItem?.asset else { return }
+        let range: ClosedRange<Double>
+        if let first = segments.first, let last = segments.last, last.end > first.start {
+            range = max(0, first.start - 1.5)...min(duration, last.end + 1)
+        } else {
+            range = 0...duration
+        }
+        let id = solve.id
+        let input = ReconstructionRunner.Input(
+            solveID: id, asset: asset, duration: duration, range: range, crop: cubeFrame,
+            scramble: solve.scramble, method: phaseTemplate, markedPhases: segments)
+        runner.start(input) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let reconstruction):
+                self.store(reconstruction, for: id, applyIfEmpty: true)
+            case .failure(let error):
+                if self.selectedSolveID == id, !(error is CancellationError) {
+                    self.segmentMessage = "Reconstruction failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Saves a reconstruction on its solve, whether or not that solve is still open.
+    func store(_ value: CubeReconstruction?, for id: UUID, applyIfEmpty: Bool) {
+        guard let index = solves.firstIndex(where: { $0.id == id }) else { return }
+        if selectedSolveID == id { cancelPendingSave(); saveNow() }
+        var solve = solves[index]
+        solve.reconstruction = value
+        if solve.cubeFrame == nil, let region = value?.cubeRegion { solve.cubeFrame = region }
+        do {
+            try analysisStore.save(solve)
+            solves[index] = solve
+        } catch { saveMessage = "Could not save reconstruction: \(error.localizedDescription)" }
+        guard selectedSolveID == id else { return }
+        reconstruction = solve.reconstruction
+        cubeFrame = solve.cubeFrame
+        guard let value else { return }
+        let status = replay?.status
+        segmentMessage = {
+            switch status {
+            case .verified: return "Reconstruction verified against the scramble."
+            case .partial(let from): return "Partial reconstruction from \(Self.timestamp(from))."
+            case .mismatch: return "Reconstruction does not solve the entered scramble. Review it before applying."
+            default: return "Reconstruction ready (\(replay?.turnCount ?? 0) turns)."
+            }
+        }()
+        if applyIfEmpty, segments.isEmpty, pendingSegment == nil, value.turns.isEmpty == false { applyReconstruction() }
+        if !showsCubeReplay { showsCubeReplay = true }
+    }
+
+    /// Replaces phases and cases with the reconstruction's, and its generated events with fresh ones.
+    func applyReconstruction() {
+        guard let analysis = reconstructionAnalysis, !analysis.segments.isEmpty else {
+            segmentMessage = "The reconstruction does not cover any phase of \(phaseTemplate.title) yet."
+            return
+        }
+        recordUndo("Apply Reconstruction")
+        segments = analysis.segments
+        pendingSegment = analysis.pendingSegment
+        let generated = { (annotation: VideoAnnotation) in
+            annotation.note.hasPrefix(ReconstructionAnalysis.eventNote) || annotation.note.hasPrefix("Suggested by")
+        }
+        annotations = annotations.filter { !generated($0) } + analysis.events.filter { event in
+            // Keep hand-marked events; skip generated ones that duplicate them.
+            !annotations.contains { !generated($0) && $0.category == event.category && abs($0.timing.start - event.timing.start) < 0.3 }
+        }
+        annotations.sort { $0.timing.start < $1.timing.start }
+        clearSelection()
+        let proven = analysis.provenPhaseIDs.count
+        segmentMessage = "Applied \(analysis.segments.count) phases (\(proven) from moves) and \(analysis.events.count) events."
+        scheduleSave()
+    }
+
+    func clearReconstruction() {
+        guard let id = selectedSolveID else { return }
+        store(nil, for: id, applyIfEmpty: false)
+        segmentMessage = "Reconstruction removed. Phases and events were kept."
+    }
+
+    func importReconstruction() {
+        guard let id = selectedSolveID else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.message = "Choose a reconstruction (Cube Solve Replay v1 JSON or a Cubelyze export)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try Data(contentsOf: url)
+            var value: CubeReconstruction
+            if let native = try? JSONDecoder().decode(CubeReconstruction.self, from: data) {
+                value = native
+            } else {
+                value = try CubeReconstruction.importReplayJSON(data)
+            }
+            if value.startScramble == nil, value.startFacelets == nil, let scramble = selectedSolve?.scramble, !scramble.isEmpty {
+                value.startScramble = scramble
+            }
+            store(value, for: id, applyIfEmpty: true)
+        } catch {
+            segmentMessage = "Could not import: \(error.localizedDescription)"
+        }
+    }
+
+    func exportReconstruction() {
+        guard let reconstruction, let solve = selectedSolve else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = solve.displayName + " reconstruction.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try reconstruction.exportReplayJSON().write(to: url, options: .atomic) }
+        catch { segmentMessage = "Could not export: \(error.localizedDescription)" }
+    }
+
+    /// Typing a scramble re-verifies the reconstruction against it (saved with the scramble).
+    func syncScrambleIntoReconstruction() {
+        guard var value = reconstruction, value.startFacelets == nil,
+              let index = solves.firstIndex(where: { $0.id == selectedSolveID }) else { return }
+        let scramble = solves[index].scramble
+        guard value.startScramble != scramble else { return }
+        value.startScramble = scramble
+        solves[index].reconstruction = value
+        reconstruction = value
+    }
+
+    func setCubeFrame(_ region: CubeRegion?, commit: Bool) {
+        cubeFrame = region
+        guard commit, let index = solves.firstIndex(where: { $0.id == selectedSolveID }) else { return }
+        solves[index].cubeFrame = region
+        scheduleSave()
+    }
+
+    /// Seeks to the start of the next (1) or previous (-1) reconstructed move.
+    func seekMove(_ offset: Int) {
+        guard let replay, !replay.steps.isEmpty else { return }
+        // Step from a seek still in flight, so quick presses keep advancing.
+        let time = seekTarget?.seconds ?? overlayTime
+        if offset > 0 {
+            if let step = replay.steps.first(where: { $0.start > time + 0.01 }) { seek(to: step.start) }
+        } else if let step = replay.steps.last(where: { $0.start < time - 0.01 }) {
+            seek(to: step.start)
+        }
     }
 }

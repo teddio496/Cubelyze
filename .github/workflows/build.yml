@@ -30,3 +30,4 @@ jobs:
           sh scripts/test-issue-tags.sh
           sh scripts/test-case-catalog.sh
           sh scripts/test-recording.sh
+          sh scripts/test-cube-model.sh
